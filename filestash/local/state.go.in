@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package env
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// Package config prepares writable state during init, before Local.Init.
+// Check the directory boundary now, before any config, database or cache I/O.
+func init() {
+	if os.Getenv("FILESTASH_INDEXER_ROOT") == "" && os.Getenv("FILESTASH_PATH") == "" {
+		return
+	}
+	if _, err := LibraryRoot(); err != nil {
+		fmt.Fprintln(os.Stderr, "Check FILESTASH_INDEXER_ROOT, private token files and FILESTASH_PATH. Keep state outside the library.")
+		os.Exit(1)
+	}
+}
+
+func overlap(a, b string) bool {
+	if strings.EqualFold(a, b) {
+		return true
+	}
+	a, b = strings.ToLower(a), strings.ToLower(b)
+	return strings.HasPrefix(a, b+string(filepath.Separator)) || strings.HasPrefix(b, a+string(filepath.Separator))
+}
+
+func LibraryRoot() (string, error) {
+	dir := os.Getenv("FILESTASH_INDEXER_ROOT")
+	if !filepath.IsAbs(dir) {
+		return "", os.ErrInvalid
+	}
+	dir, err := filepath.EvalSymlinks(dir)
+	if err != nil || filepath.Dir(dir) == dir {
+		return "", os.ErrInvalid
+	}
+	info, err := os.Stat(dir)
+	if err != nil || !info.IsDir() {
+		return "", os.ErrInvalid
+	}
+	for _, name := range []string{"FILESTASH_PATH", "FILESTASH_INDEXER_TOKEN_FILE", "FILESTASH_INDEXER_ADMIN_TOKEN_FILE"} {
+		p := os.Getenv(name)
+		if p == "" && name == "FILESTASH_INDEXER_ADMIN_TOKEN_FILE" {
+			continue
+		}
+		if !filepath.IsAbs(p) {
+			return "", os.ErrInvalid
+		}
+		private, err := filepath.EvalSymlinks(p)
+		if err != nil || filepath.Dir(private) == private || overlap(dir, private) {
+			return "", os.ErrInvalid
+		}
+		fi, err := os.Stat(private)
+		if err != nil {
+			return "", err
+		}
+		if name != "FILESTASH_PATH" {
+			if !fi.Mode().IsRegular() {
+				return "", os.ErrInvalid
+			}
+			continue
+		}
+		if !fi.IsDir() {
+			return "", os.ErrInvalid
+		}
+		for _, child := range []string{"cache", "state", "state/config", "state/db", "state/plugins", "state/certs", "state/search", "state/log", "state/config/config.json", "state/log/access.log", "state/db/metadata.sql", "state/db/share.sql", "state/db/workflow.sql"} {
+			path := filepath.Join(private, child)
+			if _, err := os.Lstat(path); os.IsNotExist(err) {
+				continue
+			}
+			actual, err := filepath.EvalSymlinks(path)
+			if err != nil || !strings.EqualFold(path, actual) {
+				return "", os.ErrInvalid
+			}
+		}
+	}
+	return dir, nil
+}

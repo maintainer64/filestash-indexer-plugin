@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Local-only build of the Filestash Local backend. All filesystem operations
+// use the same directory handle. The login form cannot select another root.
+package plg_backend_local
+
+import (
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+
+	. "github.com/mickael-kerjean/filestash/server/common"
+	"github.com/mickael-kerjean/filestash/server/pkg/env"
+	"golang.org/x/crypto/bcrypt"
+)
+
+func init() {
+	Backend.Register("local", &Local{})
+}
+
+type Local struct{ root *os.Root }
+
+var pinned struct {
+	sync.Mutex
+	root *os.Root
+}
+
+func localRoot() (*os.Root, error) {
+	pinned.Lock()
+	defer pinned.Unlock()
+	if pinned.root != nil && pinned.root.Name() == os.Getenv("FILESTASH_INDEXER_ROOT") {
+		return pinned.root, nil
+	}
+	dir, err := env.LibraryRoot()
+	if err != nil {
+		return nil, err
+	}
+	if pinned.root != nil && pinned.root.Name() == dir {
+		return pinned.root, nil
+	}
+	pinned.root, err = os.OpenRoot(dir)
+	return pinned.root, err
+}
+
+// Keep the two authentication choices of upstream Local.
+func (l Local) Init(params map[string]string, app *App) (IBackend, error) {
+	if params["path"] != "" && params["path"] != "/" {
+		return nil, ErrAuthenticationFailed
+	}
+	secret := os.Getenv("LOCAL_BACKEND_SECRET")
+	if secret == "" || params["password"] != secret {
+		if bcrypt.CompareHashAndPassword([]byte(Config.Get("auth.admin").String()), []byte(params["password"])) != nil {
+			return nil, ErrAuthenticationFailed
+		}
+	}
+	root, err := localRoot()
+	if err != nil {
+		return nil, ErrAuthenticationFailed
+	}
+	return &Local{root: root}, nil
+}
+func (l Local) PinnedRoot() string {
+	if l.root == nil {
+		return ""
+	}
+	return l.root.Name()
+}
+func (Local) LoginForm() Form {
+	return Form{Elmnts: []FormElement{
+		{Name: "type", Type: "hidden", Value: "local"},
+		{Name: "password", Type: "password", Placeholder: "Password"},
+		{Name: "path", Type: "hidden", Value: "/"},
+	}}
+}
+func (Local) Home() (string, error) { return "/", nil }
+
+// Only Ls and Stat accept the root itself.
+func name(p string, allowRoot bool) (string, error) {
+	if p == "/" && allowRoot {
+		return ".", nil
+	}
+	rel := strings.TrimSuffix(strings.TrimPrefix(p, "/"), "/")
+	if !strings.HasPrefix(p, "/") || rel == "." || !fs.ValidPath(rel) || strings.ContainsAny(rel, "\\:\x00") {
+		return "", os.ErrInvalid
+	}
+	return filepath.Localize(rel)
+}
+func (l Local) Ls(p string) ([]os.FileInfo, error) {
+	n, err := name(p, true)
+	if err != nil {
+		return nil, err
+	}
+	f, err := l.root.Open(n)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	entries, err := f.Readdir(-1)
+	if err != nil {
+		return nil, err
+	}
+	out := entries[:0]
+	for _, e := range entries {
+		if e.IsDir() || e.Mode().IsRegular() {
+			out = append(out, e)
+		}
+	}
+	return out, nil
+}
+func (l Local) Stat(p string) (os.FileInfo, error) {
+	n, err := name(p, true)
+	if err != nil {
+		return nil, err
+	}
+	return l.root.Stat(n)
+}
+func (l Local) Cat(p string) (io.ReadCloser, error) {
+	n, err := name(p, false)
+	if err != nil {
+		return nil, err
+	}
+	f, err := l.root.Open(n)
+	if err != nil {
+		return nil, err
+	}
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() {
+		f.Close()
+		return nil, os.ErrInvalid
+	}
+	return f, nil
+}
+func (Local) Meta(string) Metadata {
+	return Metadata{
+		CanCreateFile: NewBool(false), CanCreateDirectory: NewBool(false),
+		CanRename: NewBool(false), CanMove: NewBool(false), CanUpload: NewBool(false), CanDelete: NewBool(false),
+	}
+}
+func (Local) Mkdir(string) error           { return os.ErrPermission }
+func (Local) Rm(string) error              { return os.ErrPermission }
+func (Local) Mv(string, string) error      { return os.ErrPermission }
+func (Local) Save(string, io.Reader) error { return os.ErrPermission }
+func (Local) Touch(string) error           { return os.ErrPermission }

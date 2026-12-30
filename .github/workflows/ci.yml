@@ -1,0 +1,63 @@
+name: Test
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  indexer:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: '1.27.x'
+      - run: go mod verify
+      - run: go vet ./...
+      - name: Test indexer and packaged binary
+        env:
+          CGO_ENABLED: '0'
+          INDEXER_SMOKE_EXE: ${{ runner.temp }}/indexer.exe
+        run: |
+          go build -mod=readonly -trimpath -o "${{ runner.temp }}/indexer.exe" .
+          go test -count=1 ./...
+
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: '1.27.x'
+      - name: Check JavaScript and test both overlays against the pinned tree
+        run: |
+          node --input-type=module --check < filestash/library.js
+          node --input-type=module --check < filestash/console/ctrl_catalog.js
+          git init "$RUNNER_TEMP/upstream"
+          git -C "$RUNNER_TEMP/upstream" fetch --depth=1 https://github.com/mickael-kerjean/filestash.git 086af95ca498141a3bfebfdbef694a2bd53b541b
+          for profile in standard local; do
+            target="$RUNNER_TEMP/$profile"
+            git -C "$RUNNER_TEMP/upstream" worktree add --detach "$target" FETCH_HEAD
+            args=()
+            if [ "$profile" = local ]; then args+=(--local-only); fi
+            python3 filestash/apply.py "$target" "${args[@]}"
+            node scripts/test_bundle.mjs "$target"
+            (cd "$target" && go generate ./server/pkg/env ./server/pkg/mime && go test -race ./server/plugin/plg_indexer ./server/pkg/admin)
+          done
+          cd "$RUNNER_TEMP/local"
+          go test -race ./server/plugin/plg_backend_local
+          CGO_ENABLED=0 go build -tags fts5 -o "$RUNNER_TEMP/filestash" ./cmd

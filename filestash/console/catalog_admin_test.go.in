@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package admin
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+func TestCatalogConsoleRestrictedOrigin(t *testing.T) {
+	for _, tt := range []struct {
+		method, host, peer, origin, header string
+		want                               bool
+	}{
+		{"GET", "localhost:8334", "127.0.0.1:8080", "", "", true},
+		{"POST", "127.0.0.1:9456", "[::1]:8080", "http://127.0.0.1:9456", "", true},
+		{"POST", "localhost:8334", "127.0.0.1:8080", "", "", false},
+		{"POST", "localhost:8334", "127.0.0.1:8080", "http://localhost:8333", "", false},
+		{"GET", "localhost:8334", "203.0.113.15:8080", "", "", false},
+		{"GET", "example.org", "127.0.0.1:8080", "", "", false},
+		{"GET", "localhost:8334", "127.0.0.1:8080", "", "Forwarded", false},
+		{"GET", "localhost:8334", "127.0.0.1:8080", "", "X-Forwarded-For", false},
+	} {
+		r := httptest.NewRequest(tt.method, "/admin/api/catalog/settings", nil)
+		r.RemoteAddr = tt.peer
+		r.Host = tt.host
+		r.Header.Set("X-Requested-With", "XmlHttpRequest")
+		if tt.origin != "" {
+			r.Header.Set("Origin", tt.origin)
+		}
+		if tt.header != "" {
+			r.Header.Set(tt.header, "127.0.0.1")
+		}
+		if localConsole(r) != tt.want {
+			t.Errorf("unexpected policy for %+v", tt)
+		}
+		r.Header.Del("X-Requested-With")
+		if localConsole(r) {
+			t.Fatal("missing request header accepted")
+		}
+	}
+	w := httptest.NewRecorder()
+	CatalogAdmin("mcp")(nil, w, httptest.NewRequest(http.MethodGet, "/admin/api/catalog/mcp", nil))
+	if w.Code != http.StatusForbidden {
+		t.Fatal("browser guard", w.Code)
+	}
+}

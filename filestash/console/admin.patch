@@ -1,0 +1,44 @@
+--- a/server/routes.go
++++ b/server/routes.go
+@@ -57,4 +57,7 @@
+ 	router.HandleFunc("/session", NewMiddlewareChain(admin.AdminSessionAuthenticate, middlewares)).Methods("POST")
+ 	middlewares = []Middleware{ApiHeaders, AdminOnly, SecureOrigin, PluginInjector}
++	for _, resource := range []string{"settings", "mcp", "reconcile", "rebuild"} {
++		router.HandleFunc("/catalog/"+resource, NewMiddlewareChain(admin.CatalogAdmin(resource), middlewares)).Methods("GET", "POST")
++	}
+ 	router.HandleFunc("/config", NewMiddlewareChain(admin.PrivateConfigHandler, middlewares)).Methods("GET")
+ 	router.HandleFunc("/config", NewMiddlewareChain(admin.PrivateConfigUpdateHandler, middlewares)).Methods("POST")
+--- a/public/assets/boot/router_backoffice.js
++++ b/public/assets/boot/router_backoffice.js
+@@ -4,4 +4,6 @@
+     "/admin/activity": "/pages/adminpage/ctrl_activity.js",
+     "/admin/settings": "/pages/adminpage/ctrl_settings.js",
++    "/admin/indexer": "/pages/adminpage/ctrl_catalog.js",
++    "/admin/mcp": "/pages/adminpage/ctrl_catalog.js",
+     "/admin/about": "/pages/adminpage/ctrl_about.js",
+     "/admin/setup": "/pages/adminpage/ctrl_setup.js",
+--- a/public/assets/pages/adminpage/decorator_sidemenu.js
++++ b/public/assets/pages/adminpage/decorator_sidemenu.js
+@@ -46,4 +46,6 @@
+                             </a>
+                         </li>
++                        <li><a href="${toHref("/admin/indexer")}" data-link>Indexer</a></li>
++                        <li><a href="${toHref("/admin/mcp")}" data-link>MCP tokens</a></li>
+                         <li class="version">
+                             <a href="${toHref("/admin/about")}" data-link data-bind="version">
+--- a/public/assets/pages/adminpage/decorator_sidemenu.css
++++ b/public/assets/pages/adminpage/decorator_sidemenu.css
+@@ -93,4 +93,5 @@
+     .component_menu_sidebar {
+         width: 100%;
++        box-sizing: border-box;
+         height: initial;
+         display: flex;
+@@ -103,4 +104,7 @@
+         align-items: center;
+         padding-left: 10px;
++        flex-wrap: wrap;
++        gap: 8px 0;
++        white-space: nowrap;
+     }
+     .component_menu_sidebar ul li {

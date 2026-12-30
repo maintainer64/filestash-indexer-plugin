@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package plg_indexer
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"net/http"
+	"net/url"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	. "github.com/mickael-kerjean/filestash/server/common"
+	"github.com/mickael-kerjean/filestash/server/pkg/workflow/trigger"
+)
+
+type libraryFile struct {
+	Path     string `json:"path"`
+	Kind     string `json:"kind"`
+	Size     int64  `json:"bytes"`
+	Created  int64  `json:"created_ms"`
+	Modified int64  `json:"modified_ms"`
+}
+type libraryCopies struct {
+	Bytes int64    `json:"bytes_each"`
+	Paths []string `json:"paths"`
+}
+type libraryReport struct {
+	Indexed    int64 `json:"indexed_ms"`
+	Candidates int   `json:"candidates"`
+	Checked    int   `json:"checked"`
+	Groups     int   `json:"groups"`
+	Extra      int64 `json:"extra_logical_bytes"`
+
+	Completed int64 `json:"completed_ms"`
+	Files     int   `json:"files"`
+	Skipped   int   `json:"skipped"`
+}
+
+func libraryVisible(ctx *App, p string, size, mtime int64) bool {
+	if p == "." || !fs.ValidPath(p) || strings.ContainsAny(p, "\\:\x00") {
+		return false
+	}
+	if _, err := filepath.Localize(p); err != nil {
+		return false
+	}
+	full, err := PathBuilder(ctx, "/"+p)
+	if err != nil || full != ctx.Session["path"]+p {
+		return false
+	}
+	for _, auth := range Hooks.Get.AuthorisationMiddleware() {
+		if !trigger.IsFileEventObserver(auth) {
+			return false
+		}
+	}
+	fi, err := ctx.Backend.Stat(full)
+	return err == nil && fi != nil && fi.Mode().IsRegular() && fi.Size() == size && (mtime == 0 || fi.ModTime().UnixMilli() == mtime)
+}
+
+func visibleCopies(req context.Context, ctx *App, groups []libraryCopies) []libraryCopies {
+	out := make([]libraryCopies, 0, len(groups))
+	for _, group := range groups {
+		allowed := make([]string, 0, len(group.Paths))
+		for _, p := range group.Paths {
+			if req.Err() != nil {
+				return nil
+			}
+			if libraryVisible(ctx, p, group.Bytes, 0) {
+				allowed = append(allowed, p)
+			}
+		}
+		if len(allowed) > 1 {
+			out = append(out, libraryCopies{group.Bytes, allowed})
+		}
+	}
+	return out
+}
+
+// The picker sends a half-open interval. File timestamps use local midnight
+// converted by the browser to RFC3339. A filename date has no time zone.
+func libraryPeriod(query, q url.Values) bool {
+	field := query.Get("time_field")
+	switch field {
+	case "", "created", "modified", "filename":
+	default:
+		return false
+	}
+	var start time.Time
+	for _, key := range []string{"from", "until"} {
+		value := query.Get(key)
+		if value == "" {
+			continue
+		}
+		if len(value) > 40 {
+			return false
+		}
+		date, err := time.Parse(time.DateOnly, value)
+		if err != nil && field != "filename" {
+			date, err = time.Parse(time.RFC3339, value)
+		}
+		if err != nil || (key == "until" && query.Get("from") != "" && date.UnixMilli() <= start.UnixMilli()) {
+			return false
+		}
+		start = date
+		q.Set(key, value)
+	}
+	if field != "" {
+		q.Set("time_field", field)
+	}
+	return true
+}
+
+func (l *library) handle(ctx *App, w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	enabled := !r.URL.Query().Has("share") && l.allowed(ctx)
+	if r.URL.Query().Get("mode") == "available" {
+		_ = json.NewEncoder(w).Encode(map[string]bool{"enabled": enabled})
+		return
+	}
+	if !enabled {
+		SendErrorResult(w, ErrPermissionDenied)
+		return
+	}
+	query := r.URL.Query()
+	mode := query.Get("mode")
+	q := url.Values{}
+	var out any
+	var err error
+	switch mode {
+	case "status":
+		var status *libraryReport
+		err = l.get(r.Context(), "status", q, &status)
+		out = status
+	case "files", "duplicates":
+		offset, parseErr := strconv.Atoi(query.Get("offset"))
+		if !query.Has("offset") {
+			offset, parseErr = 0, nil
+		}
+		if parseErr != nil || offset < 0 || offset > 1000000000 {
+			SendErrorResult(w, ErrNotValid)
+			return
+		}
+		limit := 60
+		if mode == "duplicates" {
+			limit = 20
+		}
+		if query.Has("limit") {
+			n, e := strconv.Atoi(query.Get("limit"))
+			if e != nil || n < 1 {
+				SendErrorResult(w, ErrNotValid)
+				return
+			}
+			limit = min(n, limit)
+		}
+		// A missing or hidden file still consumes its position in the index.
+		// Advance by raw rows, never by the number of visible items.
+		q.Set("offset", strconv.Itoa(offset))
+		if mode == "files" {
+			for _, name := range []string{"kind", "folder", "sort", "order", "recursive", "q"} {
+				q.Set(name, query.Get(name))
+			}
+			if len(q.Get("q")) > 512 || len(q.Get("folder")) > 4096 || !libraryPeriod(query, q) {
+				SendErrorResult(w, ErrNotValid)
+				return
+			}
+			q.Set("limit", strconv.Itoa(limit+1))
+			var rows []libraryFile
+			err = l.get(r.Context(), mode, q, &rows)
+			if err != nil {
+				break
+			}
+			more := len(rows) > limit
+			if more {
+				rows = rows[:limit]
+			}
+			visible := make([]libraryFile, 0, len(rows))
+			for _, f := range rows {
+				// A new search aborts the previous page. Stop touching the HDD
+				// immediately, but always recheck access on a live request.
+				if r.Context().Err() != nil {
+					return
+				}
+				if libraryVisible(ctx, f.Path, f.Size, f.Modified) {
+					visible = append(visible, f)
+				}
+			}
+			out = map[string]any{"items": visible, "more": more, "next_offset": offset + len(rows)}
+		} else {
+			snap, e := l.getSnapshot(r.Context(), query.Get("snapshot"))
+			if errors.Is(e, snapshotGone) {
+				SendErrorResult(w, NewError("Refresh duplicate listing", 409))
+				return
+			}
+			err = e
+			if e == nil {
+				groups, more := snap.page(offset, limit)
+				out = map[string]any{"items": visibleCopies(r.Context(), ctx, groups), "more": more, "next_offset": offset + len(groups), "snapshot": snap.id, "groups": len(snap.groups), "extra_logical_bytes": snap.extra}
+			}
+		}
+	default:
+		SendErrorResult(w, ErrNotValid)
+		return
+	}
+	if err != nil {
+		SendErrorResult(w, NewError("Index unavailable", 503))
+		return
+	}
+	_ = json.NewEncoder(w).Encode(out)
+}

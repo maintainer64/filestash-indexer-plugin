@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package trigger
+
+// IsFileEventObserver identifies only the built-in workflow event producer
+// in this pinned revision. It never makes access decisions. Browsing the
+// index must not synthesize open/save events for every search result.
+func IsFileEventObserver(v any) bool {
+	_, ok := v.(hookAuthorisation)
+	return ok
+}

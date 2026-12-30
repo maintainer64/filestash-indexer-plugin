@@ -1,0 +1,286 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"database/sql/driver"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"path"
+	"strconv"
+	"strings"
+	"time"
+
+	"modernc.org/sqlite"
+)
+
+var badQuery = errors.New("invalid parameters")
+
+// Only invoked for explicit filename date queries. The photo archive uses
+// YYYY-MM-DD... names, and filesystem dates often reflect an import instead.
+func init() {
+	sqlite.MustRegisterDeterministicScalarFunction("filename_day", 1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+		p, ok := args[0].(string)
+		if !ok {
+			return nil, nil
+		}
+		base := path.Base(p)
+		if len(base) < 10 {
+			return nil, nil
+		}
+		day, err := time.Parse(time.DateOnly, base[:10])
+		if err != nil {
+			return nil, nil
+		}
+		return day.UnixMilli(), nil
+	})
+}
+
+// BINARY range for a slash-terminated prefix. '0' immediately follows '/'.
+// Unlike LIKE, this is case-sensitive and treats '_' and '%' literally.
+func pathRange(prefix string) (string, []any) {
+	if prefix == "" {
+		return "1=1", nil
+	}
+	return "path>=? AND path<?", []any{prefix, strings.TrimSuffix(prefix, "/") + "0"}
+}
+
+func page(q url.Values) (limit, offset int, err error) {
+	limit = 100
+	if q.Has("limit") {
+		limit, err = strconv.Atoi(q.Get("limit"))
+		if err != nil || limit < 1 || limit > 500 {
+			return 0, 0, badQuery
+		}
+	}
+	if q.Has("offset") {
+		offset, err = strconv.Atoi(q.Get("offset"))
+		if err != nil || offset < 0 {
+			return 0, 0, badQuery
+		}
+	}
+	return
+}
+
+func (c *catalog) list(ctx context.Context, q url.Values) (any, error) {
+	return c.filePage(ctx, q, "")
+}
+
+// scope is trusted, slash-terminated and never comes from a query parameter.
+// Resolve filters below it before pagination and return only relative names.
+func (c *catalog) filePage(ctx context.Context, q url.Values, scope string) ([]file, error) {
+	limit, offset, e := page(q)
+	if e != nil {
+		return nil, e
+	}
+	order := "created"
+	switch q.Get("sort") {
+	case "", "created":
+	case "modified", "size", "path":
+		order = q.Get("sort")
+	default:
+		return nil, badQuery
+	}
+	dir := "DESC"
+	switch q.Get("order") {
+	case "", "desc":
+	case "asc":
+		dir = "ASC"
+	default:
+		return nil, badQuery
+	}
+	condition := "1=1"
+	args := []any{}
+	switch k := q.Get("kind"); k {
+	case "", "all":
+	case "photo", "video", "document", "other":
+		condition += " AND kind=?"
+		args = append(args, k)
+	default:
+		return nil, badQuery
+	}
+	folder := scope
+	if sub := strings.Trim(q.Get("folder"), "/"); sub != "" {
+		if !validRelative(sub) {
+			return nil, badQuery
+		}
+		folder += sub + "/"
+	}
+	if folder != "" {
+		cond, bounds := pathRange(folder)
+		condition += " AND " + cond
+		args = append(args, bounds...)
+	}
+	switch q.Get("recursive") {
+	case "", "true":
+	case "false":
+		condition += " AND instr(substr(path,length(?)+1),'/')=0"
+		args = append(args, folder)
+	default:
+		return nil, badQuery
+	}
+	if term := strings.TrimSpace(q.Get("q")); term != "" {
+		if scope == "" {
+			condition += " AND instr(folded,?)>0"
+		} else {
+			condition += " AND instr(substr(folded,length(?)+1),?)>0"
+			args = append(args, scope)
+		}
+		args = append(args, strings.ToLower(term))
+	}
+	column := "created"
+	switch q.Get("time_field") {
+	case "", "created":
+	case "modified":
+		column = "modified"
+	case "filename":
+		column = "filename_day(path)"
+	default:
+		return nil, badQuery
+	}
+	var since *time.Time
+	for _, param := range []struct{ key, op string }{{"from", ">="}, {"until", "<"}} {
+		if str := q.Get(param.key); str != "" {
+			t, err := time.Parse(time.DateOnly, str)
+			if err != nil && column != "filename_day(path)" {
+				t, err = time.Parse(time.RFC3339, str)
+			}
+			if err != nil {
+				return nil, badQuery
+			}
+			if param.key == "from" {
+				since = &t
+			} else if since != nil && !t.After(*since) {
+				return nil, badQuery
+			}
+			condition += " AND " + column + param.op + "?"
+			args = append(args, t.UnixMilli())
+		}
+	}
+	args = append(args, limit, offset)
+	rows, e := c.db.QueryContext(ctx, "SELECT path,kind,size,created,modified FROM files WHERE "+condition+" ORDER BY "+order+" "+dir+",path LIMIT ? OFFSET ?", args...)
+	if e != nil {
+		return nil, e
+	}
+	defer rows.Close()
+	result := []file{}
+	for rows.Next() {
+		var v file
+		if e := rows.Scan(&v.Path, &v.Kind, &v.Size, &v.Created, &v.Modified); e != nil {
+			return nil, e
+		}
+		v.Path = strings.TrimPrefix(v.Path, scope)
+		result = append(result, v)
+	}
+	return result, rows.Err()
+}
+
+type copies struct {
+	Size  int64    `json:"bytes_each"`
+	Extra int64    `json:"extra_logical_bytes"`
+	Paths []string `json:"paths"`
+}
+
+func (c *catalog) duplicates(ctx context.Context, q url.Values) (any, error) {
+	limit, offset, e := page(q)
+	if e != nil {
+		return nil, e
+	}
+	rows, e := c.db.QueryContext(ctx, `SELECT size, json_group_array(path ORDER BY path)
+ FROM files WHERE duplicate=1 GROUP BY size,digest HAVING count(*)>1
+ ORDER BY size*(count(*)-1) DESC,digest LIMIT ? OFFSET ?`, limit, offset)
+	if e != nil {
+		return nil, e
+	}
+	defer rows.Close()
+	result := []copies{}
+	for rows.Next() {
+		var group copies
+		var paths string
+		if e := rows.Scan(&group.Size, &paths); e != nil {
+			return nil, e
+		}
+		if e = json.Unmarshal([]byte(paths), &group.Paths); e != nil {
+			return nil, e
+		}
+		group.Extra = group.Size * int64(len(group.Paths)-1)
+		result = append(result, group)
+	}
+	return result, rows.Err()
+}
+
+func (c *catalog) handler(token string) http.Handler {
+	return c.api(token, adminAPI{})
+}
+
+func (c *catalog) rootID() string { return fmt.Sprintf("%x", sha256.Sum256([]byte(c.root.Name()))) }
+
+func (c *catalog) api(token string, admin adminAPI) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if strings.HasPrefix(r.URL.Path, "/v1/admin/") {
+			admin.handle(c, w, r)
+			return
+		}
+		ack := r.URL.Path == "/v1/thumbnails/ack" && r.Method == http.MethodPost
+		if r.Method != http.MethodGet && !ack {
+			w.Header().Set("Allow", "GET")
+			http.Error(w, "read only", 405)
+			return
+		}
+		if r.URL.Path == "/healthz" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if token == "" || len(r.Header.Values("Authorization")) != 1 || subtle.ConstantTimeCompare([]byte("Bearer "+token), []byte(r.Header.Get("Authorization"))) != 1 {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		timeout := 10 * time.Second
+		if r.URL.Path == "/v1/thumbnails" {
+			timeout = 70 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), timeout)
+		defer cancel()
+		var out any
+		var err error
+		switch r.URL.Path {
+		case "/v1/thumbnails":
+			out, err = c.thumbs(ctx, r)
+		case "/v1/thumbnails/ack":
+			if !ack {
+				w.Header().Set("Allow", "POST")
+				http.Error(w, "POST required", 405)
+				return
+			}
+			out, err = c.ack(ctx, r)
+		case "/v1/files":
+			out, err = c.list(ctx, r.URL.Query())
+		case "/v1/duplicates":
+			out, err = c.duplicates(ctx, r.URL.Query())
+		case "/v1/status":
+			var raw string
+			err = c.db.QueryRowContext(ctx, "SELECT coalesce(report,'null') FROM library").Scan(&raw)
+			out = json.RawMessage(raw)
+		default:
+			http.NotFound(w, r)
+			return
+		}
+		if errors.Is(err, badQuery) {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		if err != nil {
+			http.Error(w, "catalog unavailable", 503)
+			return
+		}
+		w.Header().Set("X-Indexer-Root-SHA256", c.rootID())
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(out)
+	})
+}

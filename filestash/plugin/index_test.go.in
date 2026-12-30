@@ -1,0 +1,334 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package plg_indexer
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	. "github.com/mickael-kerjean/filestash/server/common"
+	"github.com/mickael-kerjean/filestash/server/pkg/workflow/trigger"
+	local "github.com/mickael-kerjean/filestash/server/plugin/plg_backend_local"
+)
+
+type catalogTransport func(*http.Request) (*http.Response, error)
+
+func (f catalogTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func fixture(t *testing.T) (*library, *App, string) {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(dir, "library")
+	if err = os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	key := filepath.Join(dir, "token")
+	if err = os.WriteFile(key, []byte(strings.Repeat("X", 48)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FILESTASH_INDEXER_ROOT", root)
+	t.Setenv("FILESTASH_INDEXER_TOKEN_FILE", key)
+	t.Setenv("FILESTASH_INDEXER_PORT", "18790")
+	lib, err := configuredLibrary()
+	if err != nil || lib == nil {
+		t.Fatal(err)
+	}
+	if lib.rootDigest != fmt.Sprintf("%x", sha256.Sum256([]byte(root))) {
+		t.Fatal("wrong root digest")
+	}
+	app := &App{Session: map[string]string{"type": "local", "path": sessionRoot(root)}, Backend: &local.Local{}}
+	if _, ok := app.Backend.(pinnedLocal); ok {
+		t.Setenv("FILESTASH_PATH", t.TempDir())
+		t.Setenv("FILESTASH_INDEXER_ADMIN_TOKEN_FILE", "")
+		t.Setenv("LOCAL_BACKEND_SECRET", "test-only")
+		app.Backend, err = app.Backend.Init(map[string]string{"password": "test-only", "path": "/"}, app)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return lib, app, root
+}
+
+func mockResponse(raw, rootDigest string) *http.Response {
+	h := http.Header{}
+	h.Set("X-Indexer-Root-SHA256", rootDigest)
+	return &http.Response{StatusCode: http.StatusOK, Header: h, Body: io.NopCloser(strings.NewReader(raw))}
+}
+
+func TestRootBinding(t *testing.T) {
+	lib, app, root := fixture(t)
+	if !lib.allowed(app) {
+		t.Fatal("matching local backend denied")
+	}
+	app.Share.Id = "shared"
+	if lib.allowed(app) {
+		t.Fatal("share allowed")
+	}
+	app.Share.Id = ""
+	for _, p := range []string{"", "/", lib.sessionPath + "sub/", lib.sessionPath + "../", lib.sessionPath + "other"} {
+		if p == lib.sessionPath {
+			continue
+		}
+		app.Session["path"] = p
+		if lib.allowed(app) {
+			t.Fatalf("wrong path %q", p)
+		}
+	}
+	app.Session["path"] = lib.sessionPath
+	backend := app.Backend
+	app.Backend = &struct{ IBackend }{}
+	if lib.allowed(app) {
+		t.Fatal("wrong backend with local type")
+	}
+	app.Backend = backend
+	if _, pinned := app.Backend.(pinnedLocal); pinned {
+		app.Backend = &local.Local{}
+		if lib.allowed(app) {
+			t.Fatal("uninitialized backend")
+		}
+		app.Backend = backend
+	} else {
+		if err := os.Rename(root, root+"-old"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(root, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if lib.allowed(app) {
+			t.Fatal("substituted root")
+		}
+	}
+	t.Setenv("FILESTASH_INDEXER_PORT", "http://example.invalid")
+	if _, err := configuredLibrary(); err == nil {
+		t.Fatal("invalid port")
+	}
+	t.Setenv("FILESTASH_INDEXER_PORT", "")
+	key := filepath.Join(root, "token")
+	if err := os.WriteFile(key, []byte(strings.Repeat("Y", 48)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FILESTASH_INDEXER_TOKEN_FILE", key)
+	if _, err := configuredLibrary(); err == nil {
+		t.Fatal("token in library")
+	}
+	t.Setenv("FILESTASH_INDEXER_TOKEN_FILE", "")
+	t.Setenv("FILESTASH_INDEXER_ROOT", "")
+	if l, err := configuredLibrary(); l != nil || err != nil || l.allowed(app) {
+		t.Fatal("must opt in")
+	}
+}
+
+func TestWrongIndexer(t *testing.T) {
+	lib, app, _ := fixture(t)
+	for _, digest := range []string{"", "other"} {
+		lib.client.Transport = catalogTransport(func(r *http.Request) (*http.Response, error) {
+			return mockResponse(`{"files":12345}`, digest), nil
+		})
+		w := httptest.NewRecorder()
+		lib.handle(app, w, httptest.NewRequest(http.MethodGet, "/api/files/library?mode=status", nil))
+		if w.Code != 503 || strings.Contains(w.Body.String(), "12345") {
+			t.Fatal("returned metadata from wrong index")
+		}
+	}
+}
+
+func TestCatalogRequests(t *testing.T) {
+	lib, ctx, dir := fixture(t)
+	key := lib.token
+	for name, content := range map[string]string{"a.pdf": "AB", "b.pdf": "AB"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hits := 0
+	lib.client.Transport = catalogTransport(func(r *http.Request) (*http.Response, error) {
+		hits++
+		if r.Method != "GET" || r.URL.Host != "127.0.0.1:18790" || r.Header.Get("Authorization") != "Bearer "+key || r.URL.Query().Has("token") {
+			t.Fatal("bad service request")
+		}
+		var raw string
+		switch r.URL.Path {
+		case "/v1/status":
+			raw = `{"indexed_ms":111,"files":2,"groups":1,"internal":"private"}`
+		case "/v1/files":
+			if r.URL.Query().Get("offset") == "2" && r.URL.Query().Get("limit") == "3" {
+				raw = `[{"path":"missing1","bytes":1},{"path":"missing2","bytes":1},{"path":"b.pdf","bytes":2}]`
+				break
+			}
+			if r.URL.Query().Get("limit") != "61" || r.URL.Query().Get("q") != "sample" {
+				t.Fatal("bad query")
+			}
+			raw = `[{"path":"a.pdf","bytes":2},{"path":"../private","bytes":3},{"path":"missing","bytes":1}]`
+		case "/v1/duplicates":
+			raw = `[{"bytes_each":2,"paths":["a.pdf","b.pdf","missing"]}]`
+		default:
+			t.Fatal("unexpected request")
+		}
+		return mockResponse(raw, lib.rootDigest), nil
+	})
+	request := func(q string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		lib.handle(ctx, w, httptest.NewRequest("GET", "/api/files/library?"+q, nil))
+		return w
+	}
+	for q, want := range map[string]string{"mode=available": `"enabled":true`, "mode=status": `"files":2`, "mode=files&q=sample&limit=5000&token=test": "a.pdf", "mode=duplicates": "b.pdf"} {
+		w := request(q)
+		if w.Code != 200 || !strings.Contains(w.Body.String(), want) || w.Header().Get("Cache-Control") != "private, no-store" {
+			t.Fatal(q, w.Code)
+		}
+		for _, s := range []string{"private", "missing", key} {
+			if strings.Contains(w.Body.String(), s) {
+				t.Fatal("data leak")
+			}
+		}
+	}
+	w := request("mode=files&offset=2&limit=2")
+	var batch struct {
+		Items []libraryFile `json:"items"`
+		More  bool          `json:"more"`
+		Next  int           `json:"next_offset"`
+	}
+	if e := json.Unmarshal(w.Body.Bytes(), &batch); e != nil || len(batch.Items) != 0 || !batch.More || batch.Next != 4 {
+		t.Fatal("filtered raw offsets", w.Body.String())
+	}
+	var groups struct {
+		Items []libraryCopies `json:"items"`
+		More  bool            `json:"more"`
+		Next  int             `json:"next_offset"`
+		ID    string          `json:"snapshot"`
+	}
+	w = request("mode=duplicates&offset=0&limit=1")
+	if e := json.Unmarshal(w.Body.Bytes(), &groups); e != nil || len(groups.Items) != 1 || groups.More || groups.Next != 1 || groups.ID == "" {
+		t.Fatal("duplicate range", w.Body.String())
+	}
+	before := hits
+	for _, q := range []string{"mode=files&offset=-1", "mode=duplicates&limit=0", "mode=files&limit=abc", "mode=thumbnails", "mode=thumbnails/ack", "mode=admin", "mode=status&share=external",
+		"mode=files&from=2025-02-29", "mode=files&time_field=unknown",
+		"mode=files&from=2026-12-15&until=2026-12-15", "mode=files&time_field=filename&from=2026-01-01T00:00:00Z"} {
+		if r := request(q); r.Code == 200 || hits != before {
+			t.Fatal("unexpected browser request", q)
+		}
+	}
+	ctx.Share.Id = "external"
+	if w := request("mode=status"); w.Code == 200 || hits != before {
+		t.Fatal("share access")
+	}
+}
+
+// The initial scan inserts new large groups ahead of page one. A visitor
+// advancing to page two must still get group 21 of the original listing.
+func TestDuplicatePagesDuringScan(t *testing.T) {
+	lib, _, _ := fixture(t)
+	makeGroup := func(i int) libraryCopies {
+		return libraryCopies{int64(3000 - i), []string{fmt.Sprintf("Archive %d/album/photo.jpg", i), fmt.Sprintf("Disk %d/album/photo.jpg", i)}}
+	}
+	var rows []libraryCopies
+	for i := 1; i <= 501; i++ {
+		rows = append(rows, makeGroup(i))
+	}
+	indexed := int64(111)
+	unstable := true
+	lib.client.Transport = catalogTransport(func(r *http.Request) (*http.Response, error) {
+		var value any
+		if r.URL.Path == "/v1/status" {
+			if indexed != 0 {
+				value = libraryReport{Indexed: indexed, Checked: len(rows) * 2, Groups: len(rows)}
+			}
+		} else if r.URL.Query().Get("offset") == "0" {
+			value = rows[:500]
+			if unstable {
+				rows = append([]libraryCopies{makeGroup(0)}, rows...)
+				unstable = false
+			}
+		} else {
+			value = rows[500:]
+		}
+		b, err := json.Marshal(value)
+		return mockResponse(string(b), lib.rootDigest), err
+	})
+	ctx := context.Background()
+	first, err := lib.getSnapshot(ctx, "")
+	if err != nil || len(first.groups) != 502 {
+		t.Fatalf("unstable batch: %v", err)
+	}
+	if small, more := first.page(7, 3); len(small) != 3 || !more || small[0].Bytes != makeGroup(7).Bytes {
+		t.Fatal("limit and offset")
+	}
+	one, more := first.page(0, 20)
+	if !more || one[19].Bytes != makeGroup(19).Bytes {
+		t.Fatal("page one")
+	}
+	rows = append([]libraryCopies{makeGroup(-1)}, rows...)
+	newer, err := lib.getSnapshot(ctx, "")
+	if err != nil || newer.id == first.id {
+		t.Fatal("refresh", err)
+	}
+	same, err := lib.getSnapshot(ctx, first.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	two, more := same.page(20, 20)
+	if !more || two[0].Bytes != makeGroup(20).Bytes || two[0].Paths[0] == two[0].Paths[1] {
+		t.Fatal("repeated or missing group")
+	}
+	if tail, more := same.page(500, 20); len(tail) != 2 || more {
+		t.Fatal("tail")
+	}
+	if _, err := lib.getSnapshot(ctx, "expired"); err != snapshotGone {
+		t.Fatal("expired snapshot")
+	}
+	indexed = 112
+	if _, err := lib.getSnapshot(ctx, first.id); err != snapshotGone {
+		t.Fatal("reused stale generation")
+	}
+	valid, err := lib.getSnapshot(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexed = 0
+	if _, err := lib.getSnapshot(ctx, valid.id); err != snapshotGone {
+		t.Fatal("reused snapshot while selected folders changed")
+	}
+	indexed = 113
+	rows[1].Paths[0] = rows[2].Paths[0]
+	rows = append(rows, makeGroup(700))
+	if _, err := lib.getSnapshot(ctx, ""); err == nil {
+		t.Fatal("accepted duplicated full path")
+	}
+}
+
+func TestLibraryPeriod(t *testing.T) {
+	for _, args := range []url.Values{
+		{"from": {"2024-02-29"}, "until": {"2024-03-01"}, "time_field": {"filename"}},
+		{"from": {"2024-03-09T19:00:00Z"}, "time_field": {"created"}},
+		{"until": {"2024-03-10T19:00:00.000Z"}, "time_field": {"modified"}},
+		{"from": {"2024-03-10T00:00:00-05:00"}, "until": {"2024-03-11T00:00:00-04:00"}},
+	} {
+		q := url.Values{}
+		if !libraryPeriod(args, q) || q.Encode() != args.Encode() {
+			t.Fatal("date filter lost before pagination", args, q)
+		}
+	}
+}
+
+func TestBuiltinWorkflowDoesNotBlockFeed(t *testing.T) {
+	lib, app, _ := fixture(t)
+	if _, err := (&trigger.FileEventTrigger{}).Init(); err != nil {
+		t.Fatal(err)
+	}
+	if !lib.allowed(app) || trigger.IsFileEventObserver(struct{}{}) {
+		t.Fatal("workflow classification")
+	}
+}

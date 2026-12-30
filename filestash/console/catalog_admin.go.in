@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package admin
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"io"
+	"mime"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/mickael-kerjean/filestash/server/pkg/config"
+	"github.com/mickael-kerjean/filestash/server/pkg/core"
+)
+
+var catalogAdminHTTP = &http.Client{
+	Transport:     &http.Transport{MaxConnsPerHost: 2, IdleConnTimeout: 20 * time.Second},
+	Timeout:       18 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+// Filestash AdminOnly permits initial setup without a password. Do not expose
+// the catalogue until setup is complete. Only local console origins are valid.
+func localConsole(r *http.Request) bool {
+	ip, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil || !net.ParseIP(ip).IsLoopback() || r.URL.RawQuery != "" ||
+		r.Header.Get("X-Requested-With") != "XmlHttpRequest" || len(r.Header.Values("Origin")) > 1 {
+		return false
+	}
+	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" {
+		return false
+	}
+	for name := range r.Header {
+		if strings.HasPrefix(strings.ToLower(name), "x-forwarded-") || strings.EqualFold(name, "Forwarded") || strings.EqualFold(name, "X-Real-IP") {
+			return false
+		}
+	}
+	host := r.Host
+	if h, _, err := net.SplitHostPort(r.Host); err == nil {
+		host = h
+	}
+	switch host {
+	case "127.0.0.1", "localhost", "::1", "[::1]":
+	default:
+		return false
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	origin := scheme + "://" + r.Host
+	return r.Header.Get("Origin") == origin || (r.Method == http.MethodGet && len(r.Header.Values("Origin")) == 0)
+}
+
+// endpoint is a constant registered by the router, never taken from a URL.
+// Forward only a bounded JSON body, without cookies, query or browser headers.
+func CatalogAdmin(endpoint string) core.HandlerFunc {
+	return func(_ *core.App, w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
+		switch endpoint {
+		case "mcp", "settings":
+		case "reconcile", "rebuild":
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if !localConsole(r) || config.Config.Get("auth.admin").String() == "" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		var body []byte
+		switch r.Method {
+		case http.MethodGet:
+		case http.MethodPost:
+			mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			if err != nil || mt != "application/json" {
+				w.WriteHeader(http.StatusUnsupportedMediaType)
+				return
+			}
+			body, err = io.ReadAll(http.MaxBytesReader(w, r.Body, 32<<10))
+			if err != nil || !json.Valid(body) {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		root, keyPath := os.Getenv("FILESTASH_INDEXER_ROOT"), os.Getenv("FILESTASH_INDEXER_ADMIN_TOKEN_FILE")
+		if !filepath.IsAbs(root) || !filepath.IsAbs(keyPath) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		root, err := filepath.EvalSymlinks(root)
+		if err != nil || root == filepath.Dir(root) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		keyPath, err = filepath.EvalSymlinks(keyPath)
+		if err != nil || strings.HasPrefix(strings.ToLower(keyPath), strings.ToLower(root+string(filepath.Separator))) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		fi, err := os.Stat(keyPath)
+		if err != nil || !fi.Mode().IsRegular() || fi.Size() > 1024 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		digest := fmt.Sprintf("%x", sha256.Sum256([]byte(root)))
+		port := os.Getenv("FILESTASH_INDEXER_PORT")
+		if port == "" {
+			port = "8335"
+		}
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		key, err := os.ReadFile(keyPath)
+		secret := strings.TrimSpace(string(key))
+		if err != nil || len(secret) < 32 || len(secret) > 256 || strings.ContainsAny(secret, " \r\n\t") {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		req, err := http.NewRequestWithContext(r.Context(), r.Method, "http://127.0.0.1:"+strconv.Itoa(n)+"/v1/admin/"+endpoint, bytes.NewReader(body))
+		if err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		req.Header.Set("X-Indexer-Root-SHA256", digest)
+		req.Header.Set("Authorization", "Bearer "+secret)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		res, err := catalogAdminHTTP.Do(req)
+		if err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		defer res.Body.Close()
+		switch res.StatusCode {
+		case 200, 202:
+		case 400, 409, 422:
+			w.WriteHeader(res.StatusCode)
+			return
+		default:
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		const max = 2 << 20
+		data, err := io.ReadAll(io.LimitReader(res.Body, max+1))
+		if res.Header.Get("X-Indexer-Root-SHA256") != digest || err != nil || len(data) > max || !json.Valid(data) || bytes.Contains(data, []byte(secret)) {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		if endpoint == "mcp" {
+			w.Header().Set("X-MCP-Port", res.Header.Get("X-MCP-Port"))
+			w.Header().Set("X-MCP-Previews", res.Header.Get("X-MCP-Previews"))
+		}
+		w.WriteHeader(res.StatusCode)
+		_, _ = w.Write(data)
+	}
+}

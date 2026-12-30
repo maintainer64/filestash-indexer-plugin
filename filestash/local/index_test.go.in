@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package plg_backend_local
+
+import (
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestReadOnly(t *testing.T) {
+	parent := t.TempDir()
+	private := filepath.Join(parent, "token")
+	root := filepath.Join(parent, "library")
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{private, filepath.Join(root, "file")} {
+		if err := os.WriteFile(p, []byte("test"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("FILESTASH_INDEXER_ROOT", root)
+	t.Setenv("FILESTASH_INDEXER_TOKEN_FILE", private)
+	t.Setenv("FILESTASH_INDEXER_ADMIN_TOKEN_FILE", "")
+	t.Setenv("LOCAL_BACKEND_SECRET", "test-only")
+	t.Setenv("FILESTASH_PATH", root)
+	params := map[string]string{"password": "test-only", "path": "/"}
+	if _, err := (Local{}).Init(params, nil); err == nil {
+		t.Fatal("exposed state")
+	}
+	profile := t.TempDir()
+	if os.Symlink(root, filepath.Join(profile, "cache")) == nil {
+		t.Setenv("FILESTASH_PATH", profile)
+		if _, err := (Local{}).Init(params, nil); err == nil {
+			t.Fatal("linked private cache")
+		}
+	}
+	t.Setenv("FILESTASH_PATH", t.TempDir())
+	if _, err := (Local{}).Init(map[string]string{"path": "/other", "password": "test-only"}, nil); err == nil {
+		t.Fatal("changed root")
+	}
+	if _, err := (Local{}).Init(map[string]string{"path": "/", "password": "wrong"}, nil); err == nil {
+		t.Fatal("wrong password")
+	}
+	b, err := (Local{}).Init(params, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pinned.root.Close(); pinned.root = nil })
+	if _, err := b.Ls("/"); err != nil {
+		t.Fatal(err)
+	}
+	for _, err := range []error{b.Save("/file", strings.NewReader("replace")), b.Mkdir("/dir"), b.Touch("/new"), b.Mv("/file", "/new"), b.Rm("/file")} {
+		if err != os.ErrPermission {
+			t.Fatal("write operation", err)
+		}
+	}
+	f, err := b.Cat("/file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(f)
+	f.Close()
+	if err != nil || string(data) != "test" {
+		t.Fatal("file changed")
+	}
+	paths := []string{"/../token", "/C:/token", "/file/../../token"}
+	if os.Symlink(private, filepath.Join(root, "link")) == nil {
+		paths = append(paths, "/link")
+	}
+	for _, p := range paths {
+		if _, err := b.Cat(p); err == nil {
+			t.Fatal("escape", p)
+		}
+		if _, err := b.Stat(p); err == nil {
+			t.Fatal("stat escape", p)
+		}
+	}
+}

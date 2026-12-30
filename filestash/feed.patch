@@ -1,0 +1,181 @@
+diff --git a/public/assets/boot/router_frontoffice.js b/public/assets/boot/router_frontoffice.js
+index e7780b7..6f8a736 100644
+--- a/public/assets/boot/router_frontoffice.js
++++ b/public/assets/boot/router_frontoffice.js
+@@ -4,4 +4,5 @@ const routes = {
+ 
+     "/": "/pages/ctrl_homepage.js",
++    "/library": "/pages/ctrl_filespage.js",
+     "/files/.*": "/pages/ctrl_filespage.js",
+     "/view/.*": "/pages/ctrl_viewerpage.js",
+diff --git a/public/assets/components/decorator_shell_filemanager.js b/public/assets/components/decorator_shell_filemanager.js
+index a499e5e..6b5de38 100644
+--- a/public/assets/components/decorator_shell_filemanager.js
++++ b/public/assets/components/decorator_shell_filemanager.js
+@@ -10,5 +10,5 @@ import ctrlSidebar, { init as initSidebar } from "./sidebar.js";
+ import { isAlreadyFocused } from "../pages/filespage/helper.js";
+ 
+-export default function(ctrl) {
++export default function(ctrl, describe = () => null) {
+     const urlToPath = (pathname = "") => decodeURIComponent(pathname.split("/").filter((_, i) => i !== 1).join("/"));
+     const $page = createElement(`
+@@ -16,5 +16,5 @@ export default function(ctrl) {
+             <aside data-bind="sidebar" class="hidden"></aside>
+             <div style="width:100%;display:flex;flex-direction:column;">
+-                <component-breadcrumb path="${safe(urlToPath(history.state.previous))}"></component-breadcrumb>
++                <component-breadcrumb path="${safe(urlToPath(history.state?.previous))}"></component-breadcrumb>
+                 <main id="main" data-bind="filemanager-children"></main>
+             </div>
+@@ -27,5 +27,6 @@ export default function(ctrl) {
+         // feature1: setup the breadcrumb path
+         const $breadcrumb = qs($page, "component-breadcrumb");
+-        $breadcrumb.setAttribute("path", urlToPath(fromHref(location.pathname + location.hash)));
++        const locationInfo = describe();
++        $breadcrumb.setAttribute("path", locationInfo?.breadcrumb ?? urlToPath(fromHref(location.pathname + location.hash)));
+ 
+         // feature2: setup the childrens
+@@ -33,7 +34,7 @@ export default function(ctrl) {
+         $main.classList.remove("hidden");
+         ctrl(createRender($main));
+-        ctrlSidebar(createRender(qs($page, `[data-bind="sidebar"]`)), {});
++        ctrlSidebar(createRender(qs($page, `[data-bind="sidebar"]`)), { path: locationInfo?.directory });
+         onDestroy(async() => {
+-            if ((history.state.previous || "").startsWith("/view/") && location.pathname.startsWith("/files/")) {
++            if ((history.state?.previous || "").startsWith("/view/") && location.pathname.startsWith("/files/")) {
+                 await animate($main, { time: 100, keyframes: slideYOut(20), fill: "none" });
+                 $main.classList.add("hidden");
+diff --git a/public/assets/components/sidebar.js b/public/assets/components/sidebar.js
+index 76d20e3..3f7d082 100644
+--- a/public/assets/components/sidebar.js
++++ b/public/assets/components/sidebar.js
+@@ -11,5 +11,5 @@ import ctrlNavigationPane from "./sidebar_files.js";
+ import ctrlTagPane from "./sidebar_tags.js";
+ 
+-export default async function ctrlSidebar(render, {}) {
++export default async function ctrlSidebar(render, { path }) {
+     if (new URL(location.toString()).searchParams.get("nav") === "false") return;
+     else if (window.self !== window.top) return;
+@@ -33,5 +33,5 @@ export default async function ctrlSidebar(render, {}) {
+     withResize($sidebar);
+ 
+-    const path = getCurrentPath("(/view/|/files/)");
++    path ??= getCurrentPath("(/view/|/files/)");
+ 
+     // fature: file navigation pane
+diff --git a/public/assets/pages/ctrl_filespage.js b/public/assets/pages/ctrl_filespage.js
+index bd7e2d5..8b06ec7 100644
+--- a/public/assets/pages/ctrl_filespage.js
++++ b/public/assets/pages/ctrl_filespage.js
+@@ -16,7 +16,9 @@ import { init as initState } from "./filespage/state_config.js";
+ import { init as initThing } from "./filespage/thing.js";
+ 
++import { addShortcuts, describeLibrary, renderLibrary, init as initLibrary } from "./filespage/library.js";
+ import "../components/breadcrumb.js";
+ 
+ export default WithShell(function(render) {
++    if (describeLibrary()) return renderLibrary(render);
+     if (new RegExp("/$").test(location.pathname) === false) {
+         navigate(location.pathname + "/");
+@@ -40,4 +42,6 @@ export default WithShell(function(render) {
+     componentSubmenu(createRender(qs($page, "[is=\"component_submenu\"]")));
+ 
++    addShortcuts($page);
++
+     // feature3: render the creation menu
+     componentNewItem(createRender(qs($page, "[is=\"component_newitem\"]")));
+@@ -61,5 +65,5 @@ export default WithShell(function(render) {
+     document.body.prepend($skip);
+     onDestroy(() => $skip.remove());
+-});
++}, describeLibrary);
+ 
+ export function init() {
+@@ -68,5 +72,5 @@ export function init() {
+         initShell(), initFilesystem(),
+         initSubmenu(), initNewItem(), initUpload(),
+-        initState(), initThing(),
++        initState(), initThing(), initLibrary(),
+     ]);
+ }
+diff --git a/public/assets/pages/filespage/ctrl_filesystem.js b/public/assets/pages/filespage/ctrl_filesystem.js
+index 4da434d..34ef3f6 100644
+--- a/public/assets/pages/filespage/ctrl_filesystem.js
++++ b/public/assets/pages/filespage/ctrl_filesystem.js
+@@ -439,5 +439,5 @@ export function createLink(file, currentPath) {
+ }
+ 
+-function gridSize(size, windowSize) {
++export function gridSize(size, windowSize) {
+     const DESIRED_FILE_WIDTH_ON_LARGE_SCREEN = 210;
+     if (windowSize > 1100) return Math.max(
+diff --git a/public/assets/pages/filespage/ctrl_submenu.js b/public/assets/pages/filespage/ctrl_submenu.js
+index c91c786..989ecde 100644
+--- a/public/assets/pages/filespage/ctrl_submenu.js
++++ b/public/assets/pages/filespage/ctrl_submenu.js
+@@ -202,5 +202,5 @@ function componentLeft(render, { $scroll, getSelectionLength$ }) {
+ }
+ 
+-function componentRight(render, { getSelectionLength$ }) {
++export function toolbarIcons() {
+     const ICONS = {
+         LIST_VIEW: "PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA1MTIgNTEyIj4KICA8cGF0aCBzdHlsZT0iZmlsbDojNjI2NDY5O2ZpbGwtb3BhY2l0eToxIiBkPSJtIDEzMy4zMzMsNTYgdiA2NCBjIDAsMTMuMjU1IC0xMC43NDUsMjQgLTI0LDI0IEggMjQgQyAxMC43NDUsMTQ0IDAsMTMzLjI1NSAwLDEyMCBWIDU2IEMgMCw0Mi43NDUgMTAuNzQ1LDMyIDI0LDMyIGggODUuMzMzIGMgMTMuMjU1LDAgMjQsMTAuNzQ1IDI0LDI0IHogbSAzNzkuMzM0LDIzMiB2IC02NCBjIDAsLTEzLjI1NSAtMTAuNzQ1LC0yNCAtMjQsLTI0IEggMjEzLjMzMyBjIC0xMy4yNTUsMCAtMjQsMTAuNzQ1IC0yNCwyNCB2IDY0IGMgMCwxMy4yNTUgMTAuNzQ1LDI0IDI0LDI0IGggMjc1LjMzMyBjIDEzLjI1NiwwIDI0LjAwMSwtMTAuNzQ1IDI0LjAwMSwtMjQgeiBtIDAsLTE2OCBWIDU2IGMgMCwtMTMuMjU1IC0xMC43NDUsLTI0IC0yNCwtMjQgSCAyMTMuMzMzIGMgLTEzLjI1NSwwIC0yNCwxMC43NDUgLTI0LDI0IHYgNjQgYyAwLDEzLjI1NSAxMC43NDUsMjQgMjQsMjQgaCAyNzUuMzMzIGMgMTMuMjU2LDAgMjQuMDAxLC0xMC43NDUgMjQuMDAxLC0yNCB6IE0gMTA5LjMzMywyMDAgSCAyNCBDIDEwLjc0NSwyMDAgMCwyMTAuNzQ1IDAsMjI0IHYgNjQgYyAwLDEzLjI1NSAxMC43NDUsMjQgMjQsMjQgaCA4NS4zMzMgYyAxMy4yNTUsMCAyNCwtMTAuNzQ1IDI0LC0yNCB2IC02NCBjIDAsLTEzLjI1NSAtMTAuNzQ1LC0yNCAtMjQsLTI0IHogTSAwLDM5MiB2IDY0IGMgMCwxMy4yNTUgMTAuNzQ1LDI0IDI0LDI0IGggODUuMzMzIGMgMTMuMjU1LDAgMjQsLTEwLjc0NSAyNCwtMjQgdiAtNjQgYyAwLC0xMy4yNTUgLTEwLjc0NSwtMjQgLTI0LC0yNCBIIDI0IEMgMTAuNzQ1LDM2OCAwLDM3OC43NDUgMCwzOTIgWiBtIDE4OS4zMzMsMCB2IDY0IGMgMCwxMy4yNTUgMTAuNzQ1LDI0IDI0LDI0IGggMjc1LjMzMyBjIDEzLjI1NSwwIDI0LC0xMC43NDUgMjQsLTI0IHYgLTY0IGMgMCwtMTMuMjU1IC0xMC43NDUsLTI0IC0yNCwtMjQgSCAyMTMuMzMzIGMgLTEzLjI1NSwwIC0yNCwxMC43NDUgLTI0LDI0IHoiIC8+Cjwvc3ZnPgo=",
+@@ -214,4 +214,9 @@ function componentRight(render, { getSelectionLength$ }) {
+     };
+ 
++    return ICONS;
++}
++
++function componentRight(render, { getSelectionLength$ }) {
++    const ICONS = toolbarIcons();
+     const escape$ = rxjs.fromEvent(window, "keydown").pipe(
+         rxjs.filter((event) => event.keyCode === 27),
+diff --git a/public/assets/pages/filespage/thing.js b/public/assets/pages/filespage/thing.js
+index 04d3afb..a6794a2 100644
+--- a/public/assets/pages/filespage/thing.js
++++ b/public/assets/pages/filespage/thing.js
+@@ -73,4 +73,5 @@ export function createThing({
+     n = 0,
+     permissions = {},
++    readOnly = false,
+ }) {
+     const [, ext] = formatFile(name);
+@@ -157,4 +158,11 @@ export function createThing({
+     }
+ 
++    // Indexed results are never part of the writable folder selection.
++    if (readOnly) {
++        $thing.classList.add("not-selected");
++        $thing.setAttribute("data-selectable", "false");
++        $checkbox.remove();
++        return $thing;
++    }
+     const checked = isSelected(n);
+     if (permissions && permissions.can_move !== false) $thing.setAttribute("draggable", "true");
+diff --git a/server/pkg/frontend/static.go b/server/pkg/frontend/static.go
+index 8aba205..c8c390d 100644
+--- a/server/pkg/frontend/static.go
++++ b/server/pkg/frontend/static.go
+@@ -77,5 +77,5 @@ func ServeFrontofficeHandler(ctx *App, res http.ResponseWriter, req *http.Reques
+ 	if url != "/" && strings.HasPrefix(url, "/s/") == false &&
+ 		strings.HasPrefix(url, "/view/") == false && strings.HasPrefix(url, "/files/") == false &&
+-		url != "/login" && url != "/logout" && strings.HasPrefix(url, "/tags") == false {
++		url != "/library" && url != "/login" && url != "/logout" && strings.HasPrefix(url, "/tags") == false {
+ 		NotFoundHandler(ctx, res, req)
+ 		return
+@@ -363,4 +363,6 @@ var preload = [][]string{
+ 		"/assets/" + BUILD_REF + "/pages/ctrl_filespage.js",
+ 		"/assets/" + BUILD_REF + "/pages/ctrl_filespage.css",
++		"/assets/" + BUILD_REF + "/pages/filespage/library.js",
++		"/assets/" + BUILD_REF + "/pages/filespage/library.css",
+ 		"/assets/" + BUILD_REF + "/pages/filespage/model_acl.js",
+ 		"/assets/" + BUILD_REF + "/pages/filespage/ctrl_filesystem.js",
+diff --git a/server/plugin/index.go b/server/plugin/index.go
+index 4ba2a75..3681b5b 100644
+--- a/server/plugin/index.go
++++ b/server/plugin/index.go
+@@ -36,4 +36,5 @@ import (
+ 	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_image_ascii"
+ 	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_image_c"
++	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_indexer"
+ 	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_license"
+ 	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_metadata_sqlite"
