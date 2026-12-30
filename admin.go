@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"errors"
+	"io"
 	"mime"
 	"net/http"
 	"os"
@@ -82,6 +84,26 @@ func (a adminAPI) handle(c *catalog, w http.ResponseWriter, r *http.Request) {
 		c.reconcileAdmin(w, r.WithContext(ctx))
 	case "/v1/admin/rebuild":
 		c.rebuildAdmin(w, r.WithContext(ctx))
+	case "/v1/admin/cache":
+		// External workers clear their own storage after this acknowledgement.
+		// Drop jobs and receipts together to prevent an automatic refill.
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", "POST")
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil || !bytes.Equal(bytes.TrimSpace(body), []byte(`{"confirm":true}`)) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if _, err = c.db.ExecContext(ctx, "DELETE FROM previews"); err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		wake(c.notice)
+		// Existing workers compare the complete response, including whitespace.
+		_, _ = io.WriteString(w, `{"clear":true}`)
 	case "/v1/admin/settings":
 		c.settingsAdmin(w, r.WithContext(ctx))
 	default:

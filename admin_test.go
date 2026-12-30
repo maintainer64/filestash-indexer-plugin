@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestAdminSeparation(t *testing.T) {
@@ -54,8 +55,51 @@ func TestAdminSeparation(t *testing.T) {
 		}
 	}
 	count(1)
-	request(handler, "POST", "/v1/admin/cache", `{"confirm":true}`, secret, false, 404)
+	const clearPath = "/v1/admin/cache"
+	const confirm = `{"confirm":true}`
+	request(handler, "GET", clearPath, "", secret, false, 405)
+	for _, body := range []string{"", "{}", `{"confirm":false}`, `{"confirm":true,"confirm":false}`,
+		`{"confirm":true,"path":"photo.jpg"}`, confirm + "{}", strings.Repeat(" ", 32<<10) + confirm} {
+		request(handler, "POST", clearPath, body, secret, false, 400)
+	}
+	mismatch := httptest.NewRequest("POST", clearPath, strings.NewReader(confirm))
+	mismatch.Header.Set("Authorization", "Bearer "+secret)
+	mismatch.Header.Set("Content-Type", "application/json")
+	mismatch.Header.Set("X-Indexer-Root-SHA256", "wrong")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, mismatch)
+	if w.Code != http.StatusConflict {
+		t.Fatal("mismatched root accepted", w.Code)
+	}
 	count(1)
+	_, err = c.db.Exec(`INSERT INTO previews(key,state) VALUES ('a','ready'),('b','retry'),('c','remove')`)
+	must(t, err)
+	must(t, c.enqueue(t.Context(), []notification{{"pending.txt", false}}, time.Now()))
+	before := report(t, c)
+	select {
+	case <-c.notice:
+	default:
+	}
+	response := request(handler, "POST", clearPath, confirm, secret, false, 200)
+	if response.Body.String() != `{"clear":true}` || response.Header().Get("X-Indexer-Root-SHA256") != c.rootID() {
+		t.Fatal("unexpected cache acknowledgement")
+	}
+	select {
+	case <-c.notice:
+	default:
+		t.Fatal("worker not notified")
+	}
+	count(0)
+	var intact bool
+	must(t, c.db.QueryRow(`SELECT (SELECT sum(n) FROM preview_counts)=0
+		AND EXISTS (SELECT 1 FROM dirty WHERE path='pending.txt')
+		AND EXISTS (SELECT 1 FROM files WHERE path='photo.jpg' AND thumb<>'')`).Scan(&intact))
+	if !intact || report(t, c).Indexed != before.Indexed {
+		t.Fatal("unexpected change outside the preview queue")
+	}
+	_, err = c.scan(t.Context())
+	must(t, err)
+	count(0)
 	if b, e := os.ReadFile(media); e != nil || string(b) != "untouched" {
 		t.Fatal("changed original")
 	}

@@ -98,6 +98,7 @@ index_request admin -H 'Content-Type: application/json' \
 | `POST /v1/admin/settings` | Replaces both `folders` and `cache_gib`. Returns the resulting settings. |
 | `POST /v1/admin/reconcile` | Send `{}` to queue a scan that reuses valid fingerprints. |
 | `POST /v1/admin/rebuild` | Send `{"confirm":true}` to queue a scan that recomputes fingerprints. It can read substantial amounts of data. |
+| `POST /v1/admin/cache` | Send exactly `{"confirm":true}` to clear all thumbnail jobs and receipts. HTTP 200 returns `{"clear":true}`. The external worker owns disk cleanup. The catalog, pending file changes, cached files and originals stay intact. |
 | `GET /v1/admin/mcp` | Lists grants under `clients` without secrets. `X-MCP-Port` and `X-MCP-Previews` report server configuration. |
 | `POST /v1/admin/mcp` | Issue or revoke a scoped client. See the [MCP administration examples](mcp.en.md#5-optional-local-administration-api) for fields, permissions and one-time token handling. Limit 16 KiB. |
 
