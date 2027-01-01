@@ -127,3 +127,16 @@ func TestMovie(t *testing.T) {
 		})
 	}
 }
+
+func TestVideoHelper(t *testing.T) {
+	helper := filepath.Join(t.TempDir(), "ffmpeg.exe")
+	if err := os.WriteFile(helper, []byte("not ffmpeg"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{"ffmpeg.exe", helper, helper + ".missing"} {
+		t.Setenv("FILESTASH_FFMPEG", s)
+		if err := CheckVideo(); err == nil {
+			t.Fatal("accepted unverified helper", s)
+		}
+	}
+}

@@ -1,0 +1,293 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package plg_authenticate_openid
+
+import (
+	"crypto/rand"
+	"crypto/rsa"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/go-jose/go-jose/v4"
+	"github.com/mickael-kerjean/filestash/server/pkg/config"
+	"github.com/mickael-kerjean/filestash/server/pkg/core"
+	"github.com/mickael-kerjean/filestash/server/pkg/env"
+	"github.com/mickael-kerjean/filestash/server/pkg/kernel"
+	"github.com/mickael-kerjean/filestash/server/pkg/middleware"
+	"github.com/mickael-kerjean/filestash/server/pkg/session"
+	"github.com/mickael-kerjean/filestash/server/pkg/token"
+	local "github.com/mickael-kerjean/filestash/server/plugin/plg_backend_local"
+	"golang.org/x/crypto/bcrypt"
+	"golang.org/x/oauth2"
+	"golang.org/x/time/rate"
+)
+
+const (
+	issuer   = "https://auth.example.org"
+	callback = "https://files.example.org" + authPath
+)
+
+func configure(t *testing.T, secret string) {
+	t.Helper()
+	t.Setenv("FILESTASH_HOST", "files.example.org")
+	t.Setenv("FILESTASH_OIDC_ISSUER", issuer)
+	t.Setenv("FILESTASH_OIDC_CLIENT_ID", "sample-client")
+	t.Setenv("CONFIG_ENCRYPT", "true")
+	t.Setenv("CONFIG_SECRET", "")
+	oldPath, oldCfg, oldKey := env.CONFIG_PATH, config.Config, env.SECRET_KEY
+	oldTransport, oldRate := client.Transport, starts
+	t.Cleanup(func() {
+		env.CONFIG_PATH, config.Config = oldPath, oldCfg
+		config.InitSecretDerivate(oldKey)
+		client.Transport, starts = oldTransport, oldRate
+		pending.Clear()
+	})
+	starts = rate.NewLimiter(rate.Inf, 1)
+	env.CONFIG_PATH = t.TempDir()
+	config.Config = config.NewConfiguration()
+	config.InitSecretDerivate(rand.Text()[:16])
+	password := rand.Text()
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = local.Register(t.TempDir(), hash); err != nil {
+		t.Fatal(err)
+	}
+	root := kernel.Backend.Get("local").(*local.Local).DuplicateRoot()
+	t.Cleanup(func() { root.Close() })
+	raw, _ := json.Marshal(map[string]any{
+		"general":     map[string]any{"secret_key": env.SECRET_KEY, "force_ssl": true},
+		"connections": []map[string]string{{"type": "local", "label": "Files"}},
+		"middleware": map[string]any{
+			"identity_provider": map[string]string{"type": "openid", "params": `{"Client_ID":"sample-client","Client_Secret":"` + secret + `","OpenID_Config_URL":"` + issuer + `/.well-known/openid-configuration","Scope":"openid profile email"}`},
+			"attribute_mapping": map[string]string{"params": `{"Files":{"type":"local","username":"{{ .preferred_username }}","password":"` + password + `","path":"/"}}`},
+		},
+	})
+	if err = config.SaveConfig(raw); err != nil {
+		t.Fatal(err)
+	}
+	disk, err := os.ReadFile(filepath.Join(env.CONFIG_PATH, "config.json"))
+	if err != nil || strings.Contains(string(disk), secret) || strings.Contains(string(disk), password) {
+		t.Fatal("expected encrypted provider and mapping")
+	}
+	if err = config.Config.Load(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type mockProvider func(*http.Request) (*http.Response, error)
+
+func (m mockProvider) RoundTrip(r *http.Request) (*http.Response, error) { return m(r) }
+
+// Exercise the Windows router's actual middleware, mapper and backend. Only
+// the provider transport is replaced. Keys and credentials are disposable.
+func TestBrowserLogin(t *testing.T) {
+	secret, access, code := rand.Text()+rand.Text(), rand.Text(), rand.Text()
+	configure(t, secret)
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: key}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var auth url.Values
+	var failure string
+	var exchanges, lookups int
+	client.Transport = mockProvider(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Scheme != "https" || r.URL.Host != "auth.example.org" || r.URL.RawQuery != "" {
+			t.Errorf("unexpected provider destination")
+			return nil, fmt.Errorf("unexpected request")
+		}
+		response := &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}}
+		var body any
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			doc := map[string]string{"issuer": issuer, "authorization_endpoint": issuer + "/api/oidc/authorization",
+				"token_endpoint": issuer + "/api/oidc/token", "jwks_uri": issuer + "/jwks.json", "userinfo_endpoint": issuer + "/api/oidc/userinfo"}
+			if failure == "issuer" {
+				doc["issuer"] = "https://other.example.org"
+			}
+			if failure == "endpoint" {
+				doc["token_endpoint"] = "https://auth.example.org.other.example.org/token"
+			}
+			body = doc
+		case "/api/oidc/token":
+			exchanges++
+			id, password, ok := r.BasicAuth()
+			if !ok || id != "sample-client" || password != secret || r.Method != "POST" ||
+				r.FormValue("redirect_uri") != callback || r.FormValue("grant_type") != "authorization_code" ||
+				r.FormValue("code") != code || r.FormValue("client_secret") != "" ||
+				oauth2.S256ChallengeFromVerifier(r.FormValue("code_verifier")) != auth.Get("code_challenge") {
+				t.Error("incorrect token request or PKCE verifier")
+			}
+			now := time.Now().Unix()
+			claims := map[string]any{"iss": issuer, "sub": "user-id", "aud": "sample-client", "exp": now + 300, "iat": now, "nonce": auth.Get("nonce")}
+			switch failure {
+			case "redirect":
+				response.StatusCode = 307
+				response.Header.Set("Location", issuer+"/unexpected")
+			case "expired":
+				claims["exp"] = now - 1
+			case "future":
+				claims["iat"] = now + 300
+			case "multiple":
+				claims["aud"] = []string{"sample-client", "other"}
+			case "iss", "nonce", "aud", "azp", "at_hash":
+				claims[failure] = "wrong"
+			}
+			raw, _ := json.Marshal(claims)
+			jws, err := signer.Sign(raw)
+			if err != nil {
+				return nil, err
+			}
+			signed, err := jws.CompactSerialize()
+			if err != nil {
+				return nil, err
+			}
+			if failure == "signature" {
+				signed = signed[:strings.LastIndexByte(signed, '.')+1] + "AAAA"
+			}
+			body = map[string]string{"id_token": signed, "access_token": access, "token_type": "Bearer"}
+		case "/jwks.json":
+			body = jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: &key.PublicKey, Algorithm: "RS256", Use: "sig"}}}
+		case "/api/oidc/userinfo":
+			lookups++
+			if r.Method != "GET" || r.Header.Get("Authorization") != "Bearer "+access {
+				t.Error("bad userinfo request")
+			}
+			user := map[string]string{"sub": "user-id", "preferred_username": "sample", "next": "//other.example.org/"}
+			if failure == "subject" {
+				user["sub"] = "someone-else"
+			}
+			if failure == "username" {
+				delete(user, "preferred_username")
+			}
+			body = user
+		default:
+			t.Error("unexpected provider request")
+			return nil, fmt.Errorf("unexpected request")
+		}
+		raw, err := json.Marshal(body)
+		response.Body = io.NopCloser(strings.NewReader(string(raw)))
+		return response, err
+	})
+	serve := middleware.NewMiddlewareChain(session.SessionAuthMiddleware, []core.Middleware{
+		middleware.ApiHeaders, middleware.SecureHeaders, middleware.PluginInjector,
+	})
+	request := func(query string, cookies ...*http.Cookie) *http.Response {
+		t.Helper()
+		r := httptest.NewRequest("GET", callback+"?"+query, nil)
+		for _, c := range cookies {
+			r.AddCookie(c)
+		}
+		w := httptest.NewRecorder()
+		serve(w, r)
+		res := w.Result()
+		if r.RequestURI != authPath || res.Header.Get("Cache-Control") != "no-store" || res.Header.Get("Referrer-Policy") != "no-referrer" {
+			t.Fatal("unsafe request logging or response policy")
+		}
+		for _, private := range []string{code, secret, access} {
+			if strings.Contains(w.Body.String()+fmt.Sprint(res.Header), private) {
+				t.Fatal("provider secret disclosed")
+			}
+		}
+		return res
+	}
+	state := base64.StdEncoding.EncodeToString([]byte(`{"next":"/library#mode=duplicates","nav":"false","preferred_username":"forged"}`))
+	entry := "action=redirect&label=Files&state=" + url.QueryEscape(state)
+	start := func() *http.Cookie {
+		t.Helper()
+		res := request(entry)
+		url, err := res.Location()
+		if err != nil || res.StatusCode != 303 || url.Scheme+"://"+url.Host+url.Path != issuer+"/api/oidc/authorization" {
+			t.Fatal("authorization redirect missing")
+		}
+		auth = url.Query()
+		if auth.Get("response_type") != "code" || auth.Get("redirect_uri") != callback || auth.Get("client_id") != "sample-client" ||
+			auth.Get("scope") != "openid profile email" || auth.Get("code_challenge_method") != "S256" || auth.Get("code_challenge") == "" ||
+			auth.Get("state") == "" || auth.Get("nonce") == "" || auth.Get("state") == state || auth.Get("nonce") == auth.Get("state") {
+			t.Fatal("incomplete authorization request")
+		}
+		if len(res.Cookies()) != 1 {
+			t.Fatal("expected exactly one browser cookie")
+		}
+		c := res.Cookies()[0]
+		if c.Name != loginCookie || !c.Secure || !c.HttpOnly || c.SameSite != http.SameSiteLaxMode || c.Domain != "" || c.Path != "/" || c.Value == "" || strings.Contains(url.String(), c.Value) {
+			t.Fatal("unsafe login cookie")
+		}
+		return c
+	}
+	answer := func() string {
+		return "code=" + code + "&state=" + auth.Get("state") + "&iss=" + url.QueryEscape(issuer)
+	}
+	reject := func(res *http.Response) {
+		t.Helper()
+		if token.FromCookies(res.Cookies()) != "" {
+			t.Fatalf("unexpected session for %s", failure)
+		}
+	}
+	for _, failure = range []string{"issuer", "endpoint"} {
+		if res := request(entry); res.Header.Get("Location") != "" || len(res.Cookies()) != 0 {
+			t.Fatal("unsafe discovery document accepted")
+		}
+	}
+	failure = ""
+	other := start()
+	c := start()
+	query := answer()
+	reject(request(query))
+	reject(request(query, other))
+	reject(request(query+"&state=wrong", c))
+	reject(request(query+"&error=access_denied", c))
+	reject(request("code="+code+"&state=wrong", c))
+	reject(request(strings.ReplaceAll(query, "auth.example.org", "other.example.org"), c))
+	if exchanges != 0 {
+		t.Fatal("unbound code exchanged")
+	}
+	res := request(query+"&label=admin&preferred_username=forged", c, &http.Cookie{Name: "ssoref", Value: "admin::" + state})
+	if res.StatusCode != 303 || res.Header.Get("Location") != "/library?nav=false#mode=duplicates" || exchanges != 1 || lookups != 1 {
+		t.Fatalf("sign-in failed, status=%d location=%q", res.StatusCode, res.Header.Get("Location"))
+	}
+	app := &core.App{Authorization: token.FromCookies(res.Cookies())}
+	s, err := session.FromRequest(httptest.NewRequest("GET", "/", nil), app)
+	if err != nil || s["username"] != "sample" || s["type"] != "local" || s["path"] != "/" || s["admin"] != "" {
+		t.Fatal("wrong user or mapping")
+	}
+	reject(request(query, c))
+	c = start()
+	a, _ := pending.Load(c.Value)
+	a.(*attempt).expires = time.Time{}
+	reject(request(answer(), c))
+	if exchanges != 1 {
+		t.Fatal("replayed or expired attempt reached provider")
+	}
+	for _, failure = range []string{"redirect", "signature", "iss", "aud", "azp", "multiple", "expired", "future", "nonce", "at_hash", "subject", "username"} {
+		c = start()
+		before := lookups
+		reject(request(answer(), c))
+		if failure != "subject" && failure != "username" && lookups != before {
+			t.Fatalf("userinfo requested with invalid %s", failure)
+		}
+	}
+}
+
+func TestNavigation(t *testing.T) {
+	for _, target := range []string{"https://other.example.org/view/file", "//other.example.org", "/\\other.example.org", "/%2fother.example.org", "/files/../admin", "/view/%2e%2e/admin", "/admin", "javascript:alert(1)"} {
+		b, _ := json.Marshal(map[string]string{"next": target})
+		if path, _ := navigation(base64.StdEncoding.EncodeToString(b)); path != "/" {
+			t.Errorf("accepted %q", target)
+		}
+	}
+}

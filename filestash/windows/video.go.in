@@ -17,8 +17,8 @@ import (
 	"github.com/mickael-kerjean/filestash/server/common"
 )
 
-// Injected by the release build. Never resolve a helper through PATH or a user directory.
-var ffmpegSHA string
+// Same pin as install_ffmpeg.py. No lookup on PATH.
+const ffmpegSHA = "ed8f66cb877087a96f5bbb40a2944f0e764f2ad8870d5cb647360d912e62bc07"
 
 type videos struct {
 	binary  string
@@ -33,23 +33,46 @@ type snapshot struct {
 	data    []byte
 }
 
-func RegisterVideo() error {
-	exe, err := os.Executable()
-	if err != nil {
-		return err
+func verifiedVideoBinary() (string, error) {
+	bin := os.Getenv("FILESTASH_FFMPEG")
+	if bin == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			return "", err
+		}
+		bin = filepath.Join(filepath.Dir(exe), "ffmpeg.exe")
 	}
-	bin := filepath.Join(filepath.Dir(exe), "ffmpeg.exe")
+	if !filepath.IsAbs(bin) || filepath.Base(bin) != "ffmpeg.exe" {
+		return "", errors.New("expected an absolute path to ffmpeg.exe")
+	}
+	st, err := os.Lstat(bin)
+	if err != nil || !st.Mode().IsRegular() {
+		return "", errors.New("missing or linked FFmpeg executable")
+	}
 	file, err := os.Open(bin)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer file.Close()
 	h := sha256.New()
 	if _, err := io.Copy(h, file); err != nil {
-		return err
+		return "", err
 	}
 	if fmt.Sprintf("%x", h.Sum(nil)) != ffmpegSHA {
-		return errors.New("unexpected FFmpeg checksum")
+		return "", errors.New("unexpected FFmpeg checksum")
+	}
+	return bin, nil
+}
+
+func CheckVideo() error {
+	_, err := verifiedVideoBinary()
+	return err
+}
+
+func RegisterVideo() error {
+	bin, err := verifiedVideoBinary()
+	if err != nil {
+		return err
 	}
 	v := &videos{binary: bin, posters: make(chan struct{}, 1), clips: make(chan struct{}, 1)}
 	for _, mime := range []string{"video/mp4", "video/quicktime", "video/x-m4v"} {

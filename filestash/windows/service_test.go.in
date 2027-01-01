@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/mickael-kerjean/filestash/server/pkg/config"
 	"github.com/mickael-kerjean/filestash/server/pkg/deployment"
 	"github.com/mickael-kerjean/filestash/server/pkg/env"
+	"github.com/tidwall/sjson"
 )
 
 func configureProfile(t *testing.T) {
@@ -51,7 +53,8 @@ func TestDeployment(t *testing.T) {
 	}
 }
 
-func TestSetup(t *testing.T) {
+func existingProfile(t *testing.T) []byte {
+	t.Helper()
 	configureProfile(t)
 	oldPath, oldCfg, oldKey := env.CONFIG_PATH, config.Config, env.SECRET_KEY
 	t.Cleanup(func() {
@@ -75,17 +78,105 @@ func TestSetup(t *testing.T) {
 	if err != nil || !strings.HasPrefix(string(local), "FILESTASH_ACCESS_HASH=$2") || bytes.Contains(local, secret) {
 		t.Fatal("invalid local.env")
 	}
-	if err := config.Config.Load(); err != nil {
-		t.Fatal(err)
-	}
-	if err := validateConfig(); err != nil {
-		t.Fatal(err)
-	}
+	t.Setenv("FILESTASH_ACCESS_HASH", strings.TrimSpace(strings.TrimPrefix(string(local), "FILESTASH_ACCESS_HASH=")))
+	return body
+}
+
+func TestSetup(t *testing.T) {
+	existingProfile(t)
 	if err := setup(); err == nil {
 		t.Fatal("setup overwrote the previous installation")
 	}
-	t.Setenv("FILESTASH_OIDC_ISSUER", "https://elsewhere.invalid")
-	if validateConfig() == nil {
-		t.Fatal("wrong provider accepted")
+}
+
+func TestExistingProfile(t *testing.T) {
+	body := existingProfile(t)
+	// Runtime services have the access hash, but no access to setup secrets.
+	t.Setenv("FILESTASH_KEYS", t.TempDir())
+	t.Setenv("ADMIN_PASSWORD", "must not replace the configured administrator")
+	t.Setenv("APPLICATION_URL", "must not replace the configured host")
+	if err := loadProfile(); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(env.CONFIG_PATH, "config.json")
+	unchanged := func(t *testing.T, want []byte) {
+		t.Helper()
+		got, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatal("preflight changed the configuration")
+		}
+	}
+	unchanged(t, body)
+	for key, value := range map[string]string{
+		"FILESTASH_OIDC_ISSUER":    "https://elsewhere.invalid",
+		"FILESTASH_OIDC_CLIENT_ID": "another-client",
+		"FILESTASH_ACCESS_HASH":    config.Config.Get("auth.admin").String(),
+	} {
+		t.Run(key, func(t *testing.T) {
+			t.Setenv(key, value)
+			if loadProfile() == nil {
+				t.Fatal("mismatched environment accepted")
+			}
+			unchanged(t, body)
+		})
+	}
+	for field, value := range map[string]any{
+		"general.secret_key":                  "",
+		"general.force_ssl":                   false,
+		"auth.admin":                          strings.Repeat("x", 60),
+		"middleware.identity_provider.params": config.Config.Get("middleware.identity_provider.params").String(),
+		"middleware.attribute_mapping.params": config.Config.Get("middleware.attribute_mapping.params").String(),
+	} {
+		t.Run(field, func(t *testing.T) {
+			bad, err := sjson.SetBytes(body, field, value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, bad, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if loadProfile() == nil {
+				t.Fatal("invalid profile accepted")
+			}
+			unchanged(t, bad)
+		})
+	}
+}
+
+func TestCheckDoesNotCreateProfile(t *testing.T) {
+	configureProfile(t)
+	oldPath, oldArgs := env.CONFIG_PATH, os.Args
+	t.Cleanup(func() { env.CONFIG_PATH, os.Args = oldPath, oldArgs })
+	env.CONFIG_PATH = filepath.Join(os.Getenv("FILESTASH_PATH"), "state", "config")
+	os.Args = []string{"filestash", "check"}
+	if err := start(); err == nil || !strings.Contains(err.Error(), "configuration file") {
+		t.Fatal("expected a missing configuration error")
+	}
+	if _, err := os.Stat(env.CONFIG_PATH); !os.IsNotExist(err) {
+		t.Fatal("check initialized a missing configuration")
+	}
+}
+
+func TestCheckLeavesDatabaseDirectoryEmpty(t *testing.T) {
+	if os.Getenv("FILESTASH_TEST_CHECK_CHILD") == "1" {
+		os.Args = []string{"filestash", "check"}
+		if err := start(); err == nil || !strings.Contains(err.Error(), "FFmpeg") {
+			t.Fatal("expected the FFmpeg check after loading the profile")
+		}
+		return
+	}
+	existingProfile(t)
+	t.Setenv("FILESTASH_TEST_CHECK_CHILD", "1")
+	t.Setenv("FILESTASH_FFMPEG", filepath.Join(t.TempDir(), "ffmpeg.exe"))
+	// A fresh process also runs package initializers before reaching main.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if output, err := exec.Command(exe, "-test.run=^TestCheckLeavesDatabaseDirectoryEmpty$").CombinedOutput(); err != nil {
+		t.Fatalf("check failed: %v %s", err, output)
+	}
+	if files, err := os.ReadDir(filepath.Join(os.Getenv("FILESTASH_PATH"), "state", "db")); err != nil || len(files) != 0 {
+		t.Fatal("check touched private databases")
 	}
 }

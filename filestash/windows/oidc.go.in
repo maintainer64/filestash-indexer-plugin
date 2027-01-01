@@ -1,0 +1,235 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Browser sign-in for the single-server Windows profile.
+package plg_authenticate_openid
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/coreos/go-oidc/v3/oidc"
+	"github.com/mickael-kerjean/filestash/server/pkg/core"
+	"github.com/mickael-kerjean/filestash/server/pkg/deployment"
+	"github.com/mickael-kerjean/filestash/server/pkg/kernel"
+	"golang.org/x/oauth2"
+	"golang.org/x/time/rate"
+)
+
+const (
+	authPath    = "/api/session/auth/"
+	loginCookie = "__Host-FilestashLogin"
+	lifetime    = 10 * time.Minute
+)
+
+var (
+	errSignIn = errors.New("OpenID sign-in failed")
+	client    = &http.Client{
+		Timeout:       10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	starts  = rate.NewLimiter(1, 10)
+	pending sync.Map
+)
+
+func init() {
+	kernel.Hooks.Register.AuthenticationMiddleware("openid", openID{})
+	kernel.Hooks.Register.Middleware(browserLogin)
+}
+
+type openID struct{}
+
+func (openID) Setup() core.Form {
+	return core.Form{Elmnts: []core.FormElement{
+		{Name: "type", Type: "hidden", Value: "openid"},
+		{Name: "OpenID Config URL", Type: "text"},
+		{Name: "Client ID", Type: "text"},
+		{Name: "Client Secret", Type: "password"},
+		{Name: "Scope", Type: "text", Value: "openid profile email"},
+	}}
+}
+
+// Filestash's Callback interface has no request argument. Keep the browser
+// cookie and provider response private to this request. The generic mapper
+// must never recover a label or extra claims from caller-supplied ssoref.
+type callbackWriter struct {
+	http.ResponseWriter
+	ctx                 context.Context
+	handle, code, state string
+}
+
+func browserLogin(next core.HandlerFunc) core.HandlerFunc {
+	return func(app *core.App, w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != authPath {
+			next(app, w, r)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		r.RequestURI = authPath // keep codes and state out of Filestash's request log
+		q, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil || !deployment.MatchesHost(r.Host) || r.Method != http.MethodGet || len(q["action"]) > 1 {
+			http.Error(w, errSignIn.Error(), http.StatusBadRequest)
+			return
+		}
+		if q.Get("action") == "redirect" {
+			// The frontend supplies base64 JSON navigation data in state.
+			// Avoid Filestash's unbound ssoref cookie by omitting label.
+			r.URL.RawQuery = "action=redirect&state=" + url.QueryEscape(q.Get("state"))
+			next(app, w, r)
+			return
+		}
+		cookies := r.CookiesNamed(loginCookie)
+		if len(cookies) != 1 || q.Has("error") || len(q["state"]) != 1 || len(q["code"]) != 1 ||
+			q.Get("code") == "" || (q.Has("iss") && (len(q["iss"]) != 1 || q.Get("iss") != deployment.Issuer())) {
+			http.Error(w, errSignIn.Error(), http.StatusForbidden)
+			return
+		}
+		cw := &callbackWriter{w, r.Context(), cookies[0].Value, q.Get("code"), q.Get("state")}
+		r.Header.Del("Cookie")
+		r.URL.RawQuery = "label=Files"
+		next(app, cw, r)
+	}
+}
+
+// Only local application destinations can survive the trip to the issuer.
+// In particular neither claims nor connection parameters are forwarded.
+func navigation(state string) (string, string) {
+	var target struct{ Next, Nav string }
+	if len(state) > 8192 {
+		return "/", ""
+	}
+	data, err := base64.StdEncoding.DecodeString(strings.ReplaceAll(state, " ", "+"))
+	if err != nil || json.Unmarshal(data, &target) != nil {
+		return "/", ""
+	}
+	u, err := url.Parse(target.Next)
+	if err != nil || u.IsAbs() || u.Host != "" || !strings.HasPrefix(target.Next, "/") ||
+		strings.HasPrefix(target.Next, "//") || strings.ContainsAny(u.Path, "\\\r\n") {
+		return "/", ""
+	}
+	for part := range strings.SplitSeq(u.Path, "/") {
+		if part == "." || part == ".." {
+			return "/", ""
+		}
+	}
+	if u.Path == "/" || u.Path == "/library" || u.Path == "/api/session/token" ||
+		strings.HasPrefix(u.Path, "/files/") || strings.HasPrefix(u.Path, "/view/") {
+		return u.String(), target.Nav
+	}
+	return "/", ""
+}
+
+type attempt struct {
+	provider               *oidc.Provider
+	state, nonce, verifier string
+	next, nav              string
+	expires                time.Time
+}
+
+func setCookie(w http.ResponseWriter, handle string, age int) {
+	http.SetCookie(w, &http.Cookie{Name: loginCookie, Value: handle, MaxAge: age, Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode})
+}
+
+func configured(p map[string]string) bool {
+	return p["Client_ID"] != "" && p["Client_ID"] == deployment.ClientID() && p["Client_Secret"] != "" &&
+		p["OpenID_Config_URL"] == deployment.DiscoveryURL() && strings.HasPrefix(deployment.Issuer(), "https://")
+}
+
+func (a *attempt) oauth(p map[string]string) *oauth2.Config {
+	endpoint := a.provider.Endpoint()
+	endpoint.AuthStyle = oauth2.AuthStyleInHeader
+	return &oauth2.Config{
+		ClientID: p["Client_ID"], ClientSecret: p["Client_Secret"],
+		RedirectURL: deployment.Origin() + authPath, Endpoint: endpoint,
+		Scopes: []string{oidc.ScopeOpenID, oidc.ScopeProfile, oidc.ScopeEmail},
+	}
+}
+
+func (openID) EntryPoint(p map[string]string, r *http.Request, w http.ResponseWriter) error {
+	if !configured(p) || !starts.Allow() {
+		return errSignIn
+	}
+	ctx := oidc.ClientContext(r.Context(), client)
+	provider, err := oidc.NewProvider(ctx, deployment.Issuer())
+	if err != nil {
+		return errSignIn
+	}
+	var metadata oidc.ProviderConfig
+	if provider.Claims(&metadata) != nil {
+		return errSignIn
+	}
+	// Authelia serves all four endpoints at the configured HTTPS origin.
+	for _, endpoint := range []string{metadata.AuthURL, metadata.TokenURL, metadata.JWKSURL, metadata.UserInfoURL} {
+		u, err := url.Parse(endpoint)
+		if err != nil || !strings.HasPrefix(endpoint, deployment.Issuer()+"/") || u.RawQuery != "" || u.Fragment != "" {
+			return errSignIn
+		}
+	}
+	next, nav := navigation(r.URL.Query().Get("state"))
+	a := &attempt{
+		provider: provider, state: rand.Text(), nonce: rand.Text(), verifier: oauth2.GenerateVerifier(),
+		next: next, nav: nav, expires: time.Now().Add(lifetime),
+	}
+	if old, err := r.Cookie(loginCookie); err == nil {
+		pending.Delete(old.Value)
+	}
+	handle := rand.Text()
+	pending.Store(handle, a)
+	time.AfterFunc(lifetime, func() { pending.Delete(handle) })
+	setCookie(w, handle, int(lifetime.Seconds()))
+	location := a.oauth(p).AuthCodeURL(a.state, oidc.Nonce(a.nonce), oauth2.S256ChallengeOption(a.verifier))
+	http.Redirect(w, r, location, http.StatusSeeOther)
+	return nil
+}
+
+func (openID) Callback(_ map[string]string, p map[string]string, w http.ResponseWriter) (map[string]string, error) {
+	cw, ok := w.(*callbackWriter)
+	if !ok || !configured(p) {
+		return nil, errSignIn
+	}
+	value, ok := pending.Load(cw.handle)
+	if !ok {
+		return nil, errSignIn
+	}
+	a := value.(*attempt)
+	if cw.state != a.state || !pending.CompareAndDelete(cw.handle, a) || !time.Now().Before(a.expires) {
+		return nil, errSignIn
+	}
+	setCookie(w, "", -1)
+	ctx := oidc.ClientContext(cw.ctx, client)
+	oauth := a.oauth(p)
+	token, err := oauth.Exchange(ctx, cw.code, oauth2.VerifierOption(a.verifier))
+	if err != nil || !token.Valid() || !strings.EqualFold(token.TokenType, "Bearer") {
+		return nil, errSignIn
+	}
+	raw, _ := token.Extra("id_token").(string)
+	id, err := a.provider.Verifier(&oidc.Config{ClientID: oauth.ClientID}).Verify(ctx, raw)
+	if err != nil || id.Nonce != a.nonce || id.Subject == "" || id.IssuedAt.IsZero() ||
+		id.IssuedAt.After(time.Now().Add(time.Minute)) || id.IssuedAt.Before(a.expires.Add(-lifetime-time.Minute)) ||
+		(id.AccessTokenHash != "" && id.VerifyAccessToken(token.AccessToken) != nil) {
+		return nil, errSignIn
+	}
+	var claims struct {
+		Party string `json:"azp"`
+	}
+	if id.Claims(&claims) != nil || (claims.Party != "" || len(id.Audience) > 1) && claims.Party != oauth.ClientID {
+		return nil, errSignIn
+	}
+	info, err := a.provider.UserInfo(ctx, oauth2.StaticTokenSource(token))
+	var user struct {
+		Name string `json:"preferred_username"`
+	}
+	if err != nil || info.Subject != id.Subject || info.Claims(&user) != nil || strings.TrimSpace(user.Name) == "" {
+		return nil, errSignIn
+	}
+	return map[string]string{
+		"sub": id.Subject, "preferred_username": user.Name, "next": a.next, "nav": a.nav,
+	}, nil
+}

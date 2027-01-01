@@ -137,3 +137,4 @@
     .library .library-path,.library .library-full-path {font-size:.78rem}
     .library .component_thing.view-list .component_filesize {display:none}
 }
+.library-shortcuts .library-source {align-self:center;font-size:.8rem;color:var(--light);margin-inline:8px}

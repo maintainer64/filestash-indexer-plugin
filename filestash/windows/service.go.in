@@ -18,6 +18,7 @@ import (
 	"github.com/mickael-kerjean/filestash/server/pkg/env"
 	local "github.com/mickael-kerjean/filestash/server/plugin/plg_backend_local"
 	preview "github.com/mickael-kerjean/filestash/server/plugin/plg_preview"
+	"github.com/tidwall/gjson"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -89,7 +90,7 @@ func setup() error {
 
 func start() error {
 	if len(os.Args) != 2 {
-		return errors.New("usage: filestash setup | serve | serve-metrics")
+		return errors.New("usage: filestash setup | check | serve | serve-metrics")
 	}
 	if err := deployment.Validate(); err != nil {
 		return err
@@ -97,7 +98,14 @@ func start() error {
 	switch os.Args[1] {
 	case "setup":
 		return setup()
-	case "serve", "serve-metrics":
+	case "check", "serve", "serve-metrics":
+		// Validate before opening listeners or starting the thumbnail worker.
+		if err := loadProfile(); err != nil {
+			return err
+		}
+		if os.Args[1] == "check" {
+			return preview.CheckVideo()
+		}
 		if os.Args[1] == "serve-metrics" {
 			if err := preview.StartMetrics(); err != nil {
 				return err
@@ -128,22 +136,63 @@ func start() error {
 		Run(r)
 		return nil
 	default:
-		return errors.New("expected setup, serve or serve-metrics")
+		return errors.New("expected setup, check, serve or serve-metrics")
 	}
+}
+
+// An existing installation must never run upstream's first-run configuration
+// initializer. It may save defaults or replace credentials before validation.
+func loadProfile() error {
+	path := filepath.Join(env.CONFIG_PATH, "config.json")
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return errors.New("expected an existing Filestash configuration file")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || !json.Valid(raw) || gjson.GetBytes(raw, "general.secret_key").String() == "" {
+		return errors.New("invalid Filestash configuration or missing secret key")
+	}
+	if err := config.Config.Load(); err != nil {
+		return err
+	}
+	// Load tolerates decryption failures and leaves the original value in
+	// place. Reject those and plaintext credentials even when they parse.
+	for _, field := range []string{"middleware.identity_provider.params", "middleware.attribute_mapping.params"} {
+		stored := gjson.GetBytes(raw, field).String()
+		if stored == "" || stored == config.Config.Get(field).String() {
+			return errors.New("expected encrypted Filestash login settings")
+		}
+	}
+	if err := validateConfig(); err != nil {
+		return err
+	}
+	config.InitSecretDerivate(config.Config.Get("general.secret_key").String())
+	return nil
 }
 
 // Both sign-in paths must use the same configured provider and client.
 func validateConfig() error {
 	cfg := config.Config
 	var params map[string]string
+	_, adminErr := bcrypt.Cost([]byte(cfg.Get("auth.admin").String()))
 	if cfg.Get("middleware.identity_provider.type").String() != "openid" ||
 		json.Unmarshal([]byte(cfg.Get("middleware.identity_provider.params").String()), &params) != nil ||
 		params["Client_ID"] != deployment.ClientID() || params["Client_Secret"] == "" ||
 		params["OpenID_Config_URL"] != deployment.DiscoveryURL() ||
 		cfg.Get("middleware.attribute_mapping.related_backend").String() != "Files" ||
+		cfg.Get("general.secret_key").String() == "" || adminErr != nil ||
 		len(cfg.Get("auth.admin").String()) != 60 || cfg.Get("general.port").Int() != 8334 ||
 		!cfg.Get("general.force_ssl").Bool() || cfg.Get("general.host").String() != deployment.Host() {
 		return errors.New("Filestash configuration does not match the Windows profile")
+	}
+	var mapping map[string]map[string]string
+	if err := json.Unmarshal([]byte(cfg.Get("middleware.attribute_mapping.params").String()), &mapping); err != nil {
+		return errors.New("invalid Filestash attribute mapping")
+	}
+	files := mapping["Files"]
+	if files["type"] != "local" || files["path"] != "/" || files["password"] == "" ||
+		bcrypt.CompareHashAndPassword([]byte(os.Getenv("FILESTASH_ACCESS_HASH")), []byte(files["password"])) != nil {
+		return errors.New("Files mapping does not match FILESTASH_ACCESS_HASH")
 	}
 	return nil
 }

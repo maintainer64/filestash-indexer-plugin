@@ -1,8 +1,4 @@
-"""Build Filestash for Windows amd64 in a clean temporary Git checkout.
-
-The OpenID plugin by Mickael Kerjean is CC BY-NC 4.0. Commercial use
-requires a separate license. The plugin is fetched and verified at build time.
-"""
+"""Build the open Windows amd64 Filestash profile in a temporary checkout."""
 import argparse
 import hashlib
 import os
@@ -10,7 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess as sp
 import tempfile
-import urllib.request
+import re
 import zipfile
 
 import office
@@ -20,55 +16,26 @@ UPSTREAM = "https://github.com/mickael-kerjean/filestash.git"
 HERE = Path(__file__).resolve().parent
 
 
-def plugin(src, archive):
-    if not archive:
-        archive = src / 'plugin.zip'
-        urllib.request.urlretrieve("https://downloads.filestash.app/latest/plugins/plg_authenticate_openid.zip", archive)
-    # The vendor regularly repacks the same sources with new ZIP timestamps.
-    # Pin the three installed files individually and ignore all other entries.
-    pinned = {
-        "index.go": "1a2cfc51f0eb7c36922a939f2e1a97243b88c644e28222ff549e890a89a66dda",
-        "utils.go": "e7c2b8ecafc6a9bd9a45be02484ed06283d1091ccfaaa2a4891964ad00c2186f",
-        "LICENSE": "41003d4a74749c0220e33dd415042164b5a1093ed401f36277234f772d22d3d0",
-    }
-    folder = src / "server/plugin/plg_authenticate_openid"
-    folder.mkdir(exist_ok=True)
-    with zipfile.ZipFile(archive) as z:
-        for name, digest in pinned.items():
-            with z.open("plg_authenticate_openid/" + name) as entry:
-                data = entry.read((1 << 20) + 1)
-            if hashlib.sha256(data).hexdigest() != digest:
-                raise ValueError("Verify OIDC source update first: " + name)
-            (folder / name).write_bytes(data)
-    return [f"server/plugin/plg_authenticate_openid/{name}" for name in pinned]
+def add_entry(z, name, data):
+    entry = zipfile.ZipInfo(name)
+    entry.create_system = 3
+    entry.external_attr = 0o100644 << 16
+    z.writestr(entry, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=6)
 
 
-FFMPEG = "ffmpeg-9.1-essentials_build"
-FFMPEG_URL = f"https://github.com/GyanD/codexffmpeg/releases/download/9.1/{FFMPEG}.zip"
-FFMPEG_SHA = "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd"
-
-
-def package(src, out, archive):
-    if not archive:
-        archive = src / (FFMPEG + ".zip")
-        urllib.request.urlretrieve(FFMPEG_URL, archive)
-    with archive.open("rb") as f:
-        if hashlib.file_digest(f, "sha256").hexdigest() != FFMPEG_SHA:
-            raise ValueError("unexpected FFmpeg archive")
-    with zipfile.ZipFile(archive) as bundle:
-        ffmpeg = bundle.read(FFMPEG + "/bin/ffmpeg.exe")
-        license = bundle.read(FFMPEG + "/LICENSE")
+def package(src, out):
     binary = src / "filestash.exe"
-    sp.run(["go", "build", "-trimpath", "-buildvcs=false", "-ldflags=-s -w -X "
-            + "github.com/mickael-kerjean/filestash/server/plugin/plg_preview.ffmpegSHA="
-            + hashlib.sha256(ffmpeg).hexdigest(), "-o", str(binary), "./cmd"],
+    sp.run(["go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false",
+            "-ldflags=-s -w", "-o", str(binary), "./cmd"],
            check=True, cwd=src, env=dict(os.environ, GOOS="windows", GOARCH="amd64"))
     with zipfile.ZipFile(out, "w") as z:
-        for name, data in [("filestash.exe", binary.read_bytes()), ("ffmpeg.exe", ffmpeg),
-                           ("FFmpeg-LICENSE.txt", license), ("FFmpeg-source.txt", (FFMPEG_URL + "\n"
-                            "https://github.com/GyanD/codexffmpeg/releases/tag/9.1\n"
-                            "https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz\n").encode())]:
-            z.writestr(zipfile.ZipInfo(name), data, compress_type=zipfile.ZIP_DEFLATED)
+        for name, path in [("filestash.exe", binary), ("LICENSE", src / "LICENSE"),
+                           ("source.zip", src / "cmd/source.zip"),
+                           ("install_ffmpeg.py", HERE / "install_ffmpeg.py"),
+                           ("README.md", HERE / "README.md"),
+                           ("LibreOffice-NOTICE.txt", HERE / "LibreOffice-NOTICE.txt"),
+                           ("LibreOffice-LICENSE.html", HERE / "LibreOffice-LICENSE.html")]:
+            add_entry(z, name, path.read_bytes())
     with out.open("rb") as f:
         print(out.name, hashlib.file_digest(f, "sha256").hexdigest())
 
@@ -86,6 +53,7 @@ OVERLAY = {
         "library_remove_other.go", "library_remove_windows.go",
         "library_remove_test.go", "library_remove_windows_test.go",
     ),
+    "server/plugin/plg_authenticate_openid": ("oidc.go", "oidc_test.go"),
     "server/plugin/plg_backend_local": ("backend_test.go",),
     "server/plugin/plg_preview": (
         "preview.go", "preview_test.go", "video.go", "video_test.go",
@@ -96,12 +64,13 @@ OVERLAY = {
     "public/assets/pages/adminpage": ("ctrl_catalog.js", "ctrl_catalog.css"),
     "public/assets/pages/viewerpage": ("application_movie.js", "application_office.js"),
 }
-PATCHES = ("windows.patch", "admin.patch")
+PATCHES = ("windows.patch", "admin.patch", "oidc.patch")
 FILES = {
     name + (".in" if name.endswith(".go") else ""): f"{folder}/{name}"
     for folder, names in OVERLAY.items() for name in names
 }
-SOURCES = ("build.py", "office.py", *PATCHES, *FILES)
+SOURCES = ("build.py", "office.py", "install_ffmpeg.py", "README.md",
+           "LibreOffice-LICENSE.html", "LibreOffice-NOTICE.txt", *PATCHES, *FILES)
 TEST_PACKAGES = ["./" + path for path in OVERLAY if not path.startswith("public/")]
 
 
@@ -113,11 +82,11 @@ def checkout(src, source):
         sp.run(["git", "-c", "core.autocrlf=false", *cmd], check=True, cwd=src)
 
 
-def prepare(src, archive):
+def prepare(src):
     for name in SOURCES:
         if (HERE / name).is_symlink() or not (HERE / name).is_file():
             raise ValueError("Missing or linked source: " + name)
-    installed = plugin(src, archive)
+    installed = []
     for name in PATCHES:
         sp.run(["git", "apply", str(HERE / name)], check=True, cwd=src)
     for name, dest in FILES.items():
@@ -158,7 +127,7 @@ def source_bundle(src, installed):
     tracked = sp.check_output(["git", "ls-files", "-z"], cwd=src).decode().split("\0")[:-1]
     with zipfile.ZipFile(src / "cmd/source.zip", "w") as z:
         def add(name, data):
-            z.writestr(zipfile.ZipInfo(name), data, compress_type=zipfile.ZIP_DEFLATED)
+            add_entry(z, name, data)
 
         for name in sorted(set(tracked + installed)):
             path = src / name
@@ -167,28 +136,42 @@ def source_bundle(src, installed):
             add(name, path.read_bytes())
         for name in SOURCES:
             add("windows/" + name, (HERE / name).read_bytes())
-        for module in ("github.com/gen2brain/h265", "github.com/disintegration/imaging"):
-            folder = sp.check_output(["go", "list", "-m", "-f", "{{.Dir}}", module], cwd=src).decode().strip()
+        # Collect notices from the modules linked into this specific binary.
+        modules = sp.check_output(
+            ["go", "list", "-deps", "-mod=readonly", "-f",
+             "{{if and .Module (not .Module.Main)}}{{.Module.Path}}|{{.Module.Dir}}{{end}}", "./cmd"],
+            cwd=src, env=dict(os.environ, GOOS="windows", GOARCH="amd64"), encoding="utf-8")
+        for line in sorted(set(modules.splitlines()) - {""}):
+            module, folder = line.split("|", 1)
             if not folder:
                 raise ValueError("Missing module: " + module)
-            add("windows/licenses/" + module + "/LICENSE", (Path(folder) / "LICENSE").read_bytes())
+            for file in sorted(Path(folder).iterdir()):
+                if file.is_file() and re.fullmatch(r"(licen[cs]e|copying|copyright|notice|patents)([._-].*)?",
+                                                   file.name, flags=re.IGNORECASE):
+                    add("windows/licenses/" + module + "/" + file.name, file.read_bytes())
+        goroot = Path(sp.check_output(["go", "env", "GOROOT"], cwd=src, encoding="utf-8").strip())
+        license_file = goroot / "LICENSE"
+        if not license_file.exists() and goroot.name == "libexec":
+            license_file = goroot.parent / "LICENSE"
+        add("windows/licenses/go/LICENSE", license_file.read_bytes())
+        office_dir = src / "public/assets/pages/viewerpage/office"
+        for name in ("LICENSE", "LICENSE.markdown", "package.json"):
+            add("windows/licenses/viewers/" + name, (office_dir / name).read_bytes())
         add("windows/viewers.txt", b"See office.py for exact versions and digests.\n"
-            b"LibreOffice WASM MPL 2.0 https://github.com/matbeedotcom/libreoffice-document-converter\n"
-            b"LibreOffice sources https://www.libreoffice.org/download/download-libreoffice/\n"
+            b"LibreOffice WASM MPL 2.0 https://www.mozilla.org/en-US/MPL/2.0/\n"
+            b"https://github.com/matbeedotcom/libreoffice-document-converter/tree/b72a3d584bc28c5111afafcf25def7a24fb5fcb0\n"
+            b"https://github.com/LibreOffice/core/tree/d1c9e0e4e1ddeb24fe8f93e56860b3765043f8b1\n"
             b"docx-preview https://github.com/VolodymyrBaydalka/docxjs and https://github.com/Stuk/jszip\n")
         add("windows/README.txt", b"Filestash for Windows, modified January 2027. See LICENSE.\n"
-            b"OpenID plugin by Mickael Kerjean, CC BY-NC 4.0. See server/plugin/plg_authenticate_openid/LICENSE.\n"
             b"To rebuild using Git, Go 1.27 and Python 3.11+, run python windows/build.py.\n")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--plugin", type=Path, help="local OpenID plugin ZIP")
     parser.add_argument("--packages", type=Path, help="directory of pinned npm pack archives")
     parser.add_argument("--source", default=UPSTREAM, help="upstream repository or local clone")
-    parser.add_argument("--ffmpeg", type=Path, help="verified FFmpeg essentials ZIP for Windows")
     parser.add_argument("--output", type=Path, default=Path("filestash.zip"))
-    parser.add_argument("--test-only", action="store_true", help="run tests without bundling Office or FFmpeg")
+    parser.add_argument("--test-only", action="store_true", help="run tests without bundling Office")
     args = parser.parse_args()
     # Never point Filestash test processes at live data or configuration.
     for name in list(os.environ):
@@ -196,16 +179,16 @@ def main():
             name.startswith("FILESTASH_") and name != "FILESTASH_TEST_FFMPEG"
         ):
             del os.environ[name]
-    os.environ.update(CGO_ENABLED="0", GOWORK="off")
+    os.environ.update(CGO_ENABLED="0", GOWORK="off", GOAMD64="v1")
     with tempfile.TemporaryDirectory() as tmp:
         src = Path(tmp)
         checkout(src, args.source)
-        installed = prepare(src, args.plugin)
+        installed = prepare(src)
         test(src)
         if not args.test_only:
             office.install(src, args.packages)
             source_bundle(src, installed)
-            package(src, args.output.resolve(), args.ffmpeg)
+            package(src, args.output.resolve())
 
 
 if __name__ == "__main__":

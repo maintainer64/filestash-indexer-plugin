@@ -1,3 +1,5 @@
 # A unified diff prefixes blank and tab-indented context lines with a space.
 * text eol=lf
 *.patch whitespace=-blank-at-eol,-space-before-tab
+# Preserve the upstream license markup and original notice verbatim.
+LibreOffice-* -text -diff

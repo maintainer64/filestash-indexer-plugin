@@ -4,19 +4,23 @@ This optional build runs a shared, writable file library behind HTTPS with OpenI
 
 **Everyone admitted by the identity provider can see and change the entire shared root.** Use this profile only with trusted accounts. Start with a disposable test library. For a read-only viewer on one machine, follow the [local-only instructions](../README.md) instead. Use one Filestash profile at a time.
 
-## 1. Build
+## 1. Install
 
-Use Git, Go 1.27.x, Python 3.11+ and a clean checkout. This script fetches [Filestash at a pinned revision](https://github.com/mickael-kerjean/filestash/tree/086af95ca498141a3bfebfdbef694a2bd53b541b) into a temporary directory. It applies both patches, installs the templates, verifies external inputs, runs tests and builds a Windows x64 ZIP. From the repository root run
+Download `filestash-windows-amd64.zip` and `SHA256SUMS` from [the same release](https://github.com/maintainer64/filestash-indexer-plugin/releases/latest). Compare the SHA-256 before extracting into a new directory outside the shared root. Keep writes to the binaries and the helper restricted to administrators. Install the pinned FFmpeg helper once from its upstream distribution using Python 3.11+.
 
 ```powershell
-py -3 filestash/windows/build.py --output filestash.zip
-Get-FileHash .\filestash.zip -Algorithm SHA256
-Expand-Archive .\filestash.zip -DestinationPath .\windows-bin
+Get-FileHash .\filestash-windows-amd64.zip -Algorithm SHA256
+Expand-Archive .\filestash-windows-amd64.zip -DestinationPath .\windows-bin
+py -3 .\windows-bin\install_ffmpeg.py .\windows-bin
 ```
 
-Keep both executables and the notices together, outside the shared root. Restrict writes to the binaries to administrators. The server checks the bundled FFmpeg hash at startup. To test just the overlay, use `--test-only`. To provide local inputs, see `--help` for `--source`, `--plugin`, `--ffmpeg` and `--packages`. The last option expects the pinned archives listed in [office.py](office.py), as named by `npm pack --ignore-scripts`. A hash mismatch stops the build. Review the upstream changes before updating a pin.
+For a managed installation, pass an existing protected tools directory to the installer and set `FILESTASH_FFMPEG` to the absolute path of its `ffmpeg.exe` for every start. The default location is beside `filestash.exe`. The installer verifies the ZIP and binary and never replaces an existing executable. To install offline, add `--archive <zip>` using the [pinned upstream distribution](https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip). The server verifies the helper before use.
 
-The [OpenID extension](https://www.filestash.app/setup-oidc.html) by Mickaël Kerjean is fetched separately under [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/). Check the vendor's terms for commercial use. Public release ZIPs contain our build scripts and patches. Build the Windows profile locally. The built server offers its corresponding source at `/source.zip`, including the upstream license and notices. Runtime settings and credentials stay outside that archive.
+The browser sign-in implementation uses [go-oidc](https://github.com/coreos/go-oidc) and [Go OAuth2](https://github.com/golang/oauth2). The shared root and account mapping stay in your local configuration. The server offers its corresponding source at `/source.zip` and includes it in the release. Keep runtime settings and credentials outside that archive.
+
+### Optional build from source
+
+From the repository root run `python filestash/windows/build.py --output filestash-windows-amd64.zip` with Git, Go 1.27.x and Python 3.11+. To rebuild from the included source archive instead, extract it separately and use `python windows/build.py`. The build fetches [Filestash at a pinned revision](https://github.com/mickael-kerjean/filestash/tree/086af95ca498141a3bfebfdbef694a2bd53b541b), applies patches, installs templates, tests the profile and checks the viewer dependencies. Use `--test-only` to skip packaging. For local inputs use `--source` and `--packages`. The latter expects the pinned archives listed in `office.py`, as named by `npm pack --ignore-scripts`. Review upstream changes before updating a pin.
 
 ## 2. Prepare the host
 
@@ -53,6 +57,8 @@ Run `.\windows-bin\filestash.exe setup` once on a new installation. It creates e
 $line = [IO.File]::ReadAllText((Join-Path $env:FILESTASH_PATH 'local.env')).TrimEnd()
 if (!$line.StartsWith('FILESTASH_ACCESS_HASH=')) { throw 'Unexpected local.env' }
 $env:FILESTASH_ACCESS_HASH = ($line -split '=', 2)[1]
+.\windows-bin\filestash.exe check
+if ($LASTEXITCODE) { throw 'Profile check failed' }
 .\windows-bin\filestash.exe serve
 ```
 
