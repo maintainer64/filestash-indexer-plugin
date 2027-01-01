@@ -49,6 +49,7 @@ OVERLAY = {
     "server/pkg/session": ("device.go", "device.html", "device_test.go"),
     "server/pkg/files": (
         "library.go", "library_snapshot.go", "library_test.go",
+        "live_receipts.go", "live_receipts_test.go",
         "library_cleanup.go", "library_cleanup_test.go", "library_remove.go",
         "library_remove_other.go", "library_remove_windows.go",
         "library_remove_test.go", "library_remove_windows_test.go",
@@ -60,7 +61,7 @@ OVERLAY = {
         "metrics.go", "metrics_test.go", "thumb_store.go", "thumb_id_windows.go",
         "thumb_id_other.go", "thumb_warm.go", "thumb_test.go",
     ),
-    "public/assets/pages/filespage": ("library.css", "library.js"),
+    "public/assets/pages/filespage": ("library.css", "library.js", "live_photo.css", "live_photo.js"),
     "public/assets/pages/adminpage": ("ctrl_catalog.js", "ctrl_catalog.css"),
     "public/assets/pages/viewerpage": ("application_movie.js", "application_office.js"),
 }

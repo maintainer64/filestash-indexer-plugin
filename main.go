@@ -108,6 +108,9 @@ func run(args []string) error {
 		if e != nil {
 			return e
 		}
+		if e = c.scanLive(ctx, 0); e != nil {
+			return e
+		}
 		return json.NewEncoder(os.Stdout).Encode(stats)
 	}
 	if *mcpPort != 0 {
@@ -139,6 +142,8 @@ func (c *catalog) serve(parent context.Context, token string, port int, watch bo
 	}
 	ctx, cancel := context.WithCancel(parent)
 	srv := http.Server{Handler: c.api(token, admin), ReadTimeout: 10 * time.Second, ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 80 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16384}
+	liveDone := make(chan struct{})
+	go func() { defer close(liveDone); c.liveWorker(ctx) }()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -148,6 +153,7 @@ func (c *catalog) serve(parent context.Context, token string, port int, watch bo
 	err = srv.Serve(ln)
 	cancel()
 	<-done
+	<-liveDone
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}

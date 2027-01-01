@@ -45,7 +45,7 @@ func main() {
 		log.Fatalf("catalog open: %v", err)
 	}
 	defer c.Close()
-	v := &viewServer{}
+	v := &viewServer{db: c}
 	if discover {
 		v, err = newView(context.Background(), c, cfg, nil)
 		if err != nil {
@@ -68,7 +68,7 @@ func main() {
 			log.Fatal("admin credential unavailable")
 		}
 		if os.Args[1] == "serve" {
-			control := http.Server{Addr: adminListen, Handler: v.uploads.adminHandler(token), ReadTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8192}
+			control := http.Server{Addr: adminListen, Handler: v.adminHandler(token), ReadTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8192}
 			go func() { log.Fatal(control.ListenAndServe()) }()
 		}
 	}
@@ -80,24 +80,30 @@ func main() {
 				log.Fatal(e)
 			}
 		}
-		items, e := c.List(ctx)
+		snapshot, e := v.snapshot(ctx, "")
 		if e != nil {
 			log.Fatal(e)
 		}
-		pictures, videos, cached := 0, 0, 0
-		for i, a := range items {
+		pictures, videos, cached, live := 0, 0, 0, 0
+		for _, a := range snapshot.items {
+			if a.Upload.Hidden {
+				continue
+			}
+			if a.Upload.LiveID != "" {
+				live++
+			}
 			if a.Kind == "VIDEO" {
 				videos++
 			} else {
 				pictures++
 			}
-			if i < 10 {
+			if pictures+videos <= 10 {
 				if _, e := c.Thumbnail(ctx, a); e == nil {
 					cached++
 				}
 			}
 		}
-		fmt.Printf("photos=%d videos=%d cached=%d/%d\n", pictures, videos, cached, min(len(items), 10))
+		fmt.Printf("photos=%d videos=%d cached=%d/%d livePhotos=%d\n", pictures, videos, cached, min(pictures+videos, 10), live)
 		return
 	}
 	srv := http.Server{Addr: "127.0.0.1:8339", Handler: v, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Minute, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 32768}

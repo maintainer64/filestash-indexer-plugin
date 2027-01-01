@@ -10,7 +10,7 @@ const read = name => readFileSync(join(dir, name), "utf8");
 const window = {};
 const origin = "http://127.0.0.1:8334";
 runInNewContext(read("boot/bundler_init.js").replaceAll("import.meta.url", JSON.stringify(origin)), { window, URL });
-for (const name of ["pages/filespage/library.js", "pages/adminpage/ctrl_catalog.js"]) {
+for (const name of ["pages/filespage/library.js", "pages/filespage/live_photo.js", "pages/adminpage/ctrl_catalog.js"]) {
     const path = "/assets/" + name;
     const code = read(name);
     window.bundler.register(path, code);

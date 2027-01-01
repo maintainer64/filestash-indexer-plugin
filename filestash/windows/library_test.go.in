@@ -81,6 +81,7 @@ func TestCatalogRequests(t *testing.T) {
 		}
 	}
 	hits := 0
+	var livePage string
 	libraryHTTP = &http.Client{Transport: catalogTransport(func(r *http.Request) (*http.Response, error) {
 		hits++
 		if r.Method != "GET" || r.URL.Host != "127.0.0.1:8335" || r.Header.Get("Authorization") != "Bearer "+key || r.URL.Query().Has("token") {
@@ -91,6 +92,13 @@ func TestCatalogRequests(t *testing.T) {
 		case "/v1/status":
 			raw = `{"indexed_ms":111,"files":2,"groups":1,"internal":"private"}`
 		case "/v1/files":
+			if (r.URL.Query().Get("live") == "1") != (livePage != "") {
+				t.Fatal("live grouping must be requested before pagination")
+			}
+			if livePage != "" {
+				raw = livePage
+				break
+			}
 			if r.URL.Query().Get("offset") == "2" && r.URL.Query().Get("limit") == "3" {
 				raw = `[{"path":"missing1","bytes":1},{"path":"missing2","bytes":1},{"path":"b.pdf","bytes":2}]`
 				break
@@ -131,6 +139,49 @@ func TestCatalogRequests(t *testing.T) {
 	if e := json.Unmarshal(w.Body.Bytes(), &batch); e != nil || len(batch.Items) != 0 || !batch.More || batch.Next != 4 {
 		t.Fatal("filtered raw offsets", w.Body.String())
 	}
+	t.Run("live photo", func(t *testing.T) {
+		makeFile := func(name string) int64 {
+			p := filepath.Join(dir, name)
+			if err := os.WriteFile(p, []byte("AB"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			fi, err := os.Stat(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return fi.ModTime().UnixMilli()
+		}
+		still, movie := makeFile("shot.jpg"), makeFile("кадр.MOV")
+		for _, tc := range []struct {
+			path       string
+			size, time int64
+			live       bool
+		}{
+			{"кадр.MOV", 2, movie, true},
+			{"кадр.MOV", 2, movie + 1, false},
+			{"кадр.MOV", 2, 0, false},
+			{"кадр.MOV", 3, movie, false},
+			{"missing.mov", 2, movie, false},
+			{"../кадр.MOV", 2, movie, false},
+		} {
+			livePage = fmt.Sprintf(`[
+				{"path":"shot.jpg","kind":"photo","bytes":2,"modified_ms":%d,
+				 "live_video":{"path":%q,"bytes":%d,"modified_ms":%d,"internal":"private"}},
+				{"path":"shot.jpg","kind":"photo","bytes":2,"modified_ms":%d,
+				 "live_video":{"path":"кадр.MOV","bytes":2,"modified_ms":%d}}
+			]`, still, tc.path, tc.size, tc.time, still+1, movie)
+			w := request("mode=files&live=1")
+			if err := json.Unmarshal(w.Body.Bytes(), &batch); err != nil || len(batch.Items) != 1 ||
+				batch.Next != 2 || strings.Contains(w.Body.String(), "private") ||
+				strings.Contains(w.Body.String(), "live_video") != tc.live {
+				t.Fatal(tc, w.Body.String())
+			}
+			if v := batch.Items[0].LiveVideo; tc.live && (v == nil || v.Path != tc.path || v.Modified != movie || v.Size != 2) {
+				t.Fatal("incorrect companion", w.Body.String())
+			}
+		}
+		livePage = ""
+	})
 	var groups struct {
 		Items []libraryCopies `json:"items"`
 		More  bool            `json:"more"`

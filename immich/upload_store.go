@@ -168,9 +168,6 @@ func (s *uploadStore) decorate(ctx context.Context, items []Asset, ids map[strin
 			return err
 		}
 		if i, ok := ids[id]; ok {
-			if _, ok := ids[info.LiveID]; !ok {
-				info.LiveID = ""
-			}
 			items[i].Upload = info
 		}
 	}
@@ -264,9 +261,20 @@ func (s *uploadStore) commit(ctx context.Context, u User, tmp *os.File, form upl
 	}
 	prior, err := s.receipt(u.ID, "", form.SHA256)
 	if err == nil {
-		// A still uploaded on its own may later arrive with its motion part.
-		if form.LiveID != "" && prior.Upload.LiveID == "" {
+		// A retry can attach a missing movie or repair a receipt after
+		// the phone restored the movie under a new versioned ID.
+		if form.LiveID != "" && prior.Upload.LiveID != form.LiveID {
+			if prior.Upload.LiveID != "" {
+				_, oldErr := s.receipt(u.ID, prior.Upload.LiveID, "")
+				if oldErr == nil {
+					return prior, true, nil
+				}
+				if !errors.Is(oldErr, sql.ErrNoRows) && !errors.Is(oldErr, os.ErrNotExist) {
+					return Asset{}, false, oldErr
+				}
+			}
 			_, err = s.db.Exec("UPDATE receipts SET live=? WHERE id=?", form.LiveID, prior.ID)
+			prior.Upload.LiveID = form.LiveID
 		}
 		return prior, true, err
 	}

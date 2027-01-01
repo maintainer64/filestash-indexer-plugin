@@ -15,7 +15,7 @@ func TestAdminControls(t *testing.T) {
 	p := newUploadPhone(t)
 	s := p.v.uploads
 	key := randomValue()
-	h := s.adminHandler(key)
+	h := p.v.adminHandler(key)
 	call := func(m, token, body string, want int, mutate func(*http.Request)) pluginSettings {
 		t.Helper()
 		w := httptest.NewRecorder()

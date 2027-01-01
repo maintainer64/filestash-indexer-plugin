@@ -18,8 +18,8 @@ type mobileSearchQuery struct {
 	TakenAfter, TakenBefore                        *time.Time
 	CreatedAfter, CreatedBefore                    *time.Time
 	UpdatedAfter, UpdatedBefore                    *time.Time
-	IsFavorite, IsMotion, IsOffline                bool
-	IsNotInAlbum                                   *bool
+	IsFavorite, IsOffline                          bool
+	IsNotInAlbum, IsMotion                         *bool
 	PersonIDs, TagIDs, AlbumIDs                    []string
 	Country, State, City, Make, Model              string
 	Description, OCR                               string
@@ -29,7 +29,8 @@ type mobileSearchQuery struct {
 
 func (q mobileSearchQuery) matches(a *Asset) bool {
 	// Missing catalog metadata cannot satisfy positive filters.
-	if (q.Visibility != "" && q.Visibility != "timeline") || a.Upload.Hidden || q.IsFavorite || (q.IsMotion && a.Upload.LiveID == "") || q.IsOffline ||
+	if (q.Visibility != "" && q.Visibility != "timeline") || a.Upload.Hidden || q.IsFavorite || q.IsOffline ||
+		(q.IsMotion != nil && *q.IsMotion != (a.Upload.LiveID != "")) ||
 		(q.IsNotInAlbum != nil && !*q.IsNotInAlbum) || len(q.PersonIDs)+len(q.TagIDs)+len(q.AlbumIDs) != 0 ||
 		q.Country != "" || q.State != "" || q.City != "" || q.Make != "" || q.Model != "" ||
 		q.Description != "" || q.OCR != "" || q.Rating != nil {

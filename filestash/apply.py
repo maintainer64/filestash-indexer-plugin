@@ -50,7 +50,9 @@ def install(root: Path, local_only: bool = False) -> None:
     copies = [(src, plugin / src.stem) for src in sorted((HERE / "plugin").glob("*.go.in"))]
     copies.append((HERE / "workflow.go.in", root / "server/pkg/workflow/trigger/indexer.go"))
     copies += [(HERE / name, pages / name) for name in ("library.js", "library.css")]
-    if plugin.exists() or len(copies) < 5:
+    # Shared feed player. Only the Windows profile can also transcode a clip.
+    copies += [(HERE / "windows" / name, pages / name) for name in ("live_photo.js", "live_photo.css")]
+    if plugin.exists() or len(copies) < 7:
         raise SystemExit("Missing integration files or plugin directory already exists.")
     for src, dest in copies:
         if not src.is_file() or os.path.lexists(dest) or not dest.resolve().is_relative_to(root):

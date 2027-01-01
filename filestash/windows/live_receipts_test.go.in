@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package files
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mickael-kerjean/filestash/server/pkg/core"
+)
+
+func TestLiveReceiptListing(t *testing.T) {
+	oldHTTP, oldToken, oldReceipts := libraryHTTP, libraryTokenFile, uploadReceipts
+	t.Cleanup(func() { libraryHTTP, libraryTokenFile, uploadReceipts = oldHTTP, oldToken, oldReceipts })
+	uploadReceipts = new(receiptCache)
+	keys, dir := t.TempDir(), t.TempDir()
+	t.Setenv("FILESTASH_KEYS", keys)
+	libraryTokenFile = filepath.Join(keys, "indexer.token")
+	indexKey, gatewayKey := strings.Repeat("X", 48), strings.Repeat("Y", 48)
+	for name, key := range map[string]string{"indexer.token": indexKey, "immich-admin.token": gatewayKey} {
+		if err := os.WriteFile(filepath.Join(keys, name), []byte(key+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := &core.App{Session: map[string]string{"type": "local", "path": "/"}, Backend: librarySandbox{dir: dir}}
+	makeRow := func(name, kind string) libraryRow {
+		p := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(name), 0600); err != nil {
+			t.Fatal(err)
+		}
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return libraryRow{
+			libraryFile: libraryFile{Path: name, Size: fi.Size(), Modified: fi.ModTime().UnixMilli(), Kind: kind},
+			LiveStamp:   "private:" + name,
+		}
+	}
+	photo := makeRow("Immich/album/IMG.HEIC", "photo")
+	video := makeRow("Immich/album/upload.mp4", "video")
+	other := makeRow("Immich/album/other.jpg", "photo")
+	inferred := makeRow("Immich/album/IMG.MOV", "video")
+	inferred.LiveStill = &libraryCompanion{photo.Path, photo.Size, photo.Modified}
+	outside := makeRow("other.jpg", "photo")
+	movie := makeRow("other.mov", "video")
+	movie.LiveStamp = ""
+	movie.LiveStill = &libraryCompanion{outside.Path, outside.Size, outside.Modified}
+	legacy := makeRow("iPhone/a.jpeg", "photo")
+	legacyVideo := makeRow("iPhone/b.m4v", "video")
+	pair := func(p, v libraryRow) liveReceipt {
+		return liveReceipt{p.Path, v.Path, p.LiveStamp, v.LiveStamp, p.Size, v.Size, p.Modified, v.Modified}
+	}
+	receipt := pair(photo, video)
+	receipts := []liveReceipt{receipt, pair(legacy, legacyVideo)}
+	calls, gatewayStatus := 0, http.StatusOK
+	var rows []libraryRow
+	libraryHTTP = &http.Client{Transport: catalogTransport(func(r *http.Request) (*http.Response, error) {
+		var response any
+		status, header := 200, make(http.Header)
+		switch r.URL.Host {
+		case "127.0.0.1:8335":
+			if r.URL.Path != "/v1/files" || r.Header.Get("Authorization") != "Bearer "+indexKey {
+				t.Fatal("wrong index request")
+			}
+			q := r.URL.Query()
+			want := q.Get("live") == "1" && (q.Get("kind") == "" || q.Get("kind") == "all") &&
+				q.Get("q") == "" && q.Get("from") == "" && q.Get("until") == ""
+			if (q.Get("companions") == "1") != want || q.Get("offset") != "7" || q.Get("limit") != "4" {
+				t.Fatal("wrong companion query", q)
+			}
+			response = rows
+		case "127.0.0.1:8340":
+			calls++
+			if r.Method != "GET" || r.URL.RequestURI() != "/v1/admin/live-pairs" ||
+				r.Header.Get("Authorization") != "Bearer "+gatewayKey || len(r.Header) != 1 {
+				t.Fatal("unsafe gateway request")
+			}
+			if deadline, ok := r.Context().Deadline(); !ok || time.Until(deadline) > 3*time.Second {
+				t.Fatal("missing gateway deadline")
+			}
+			status = gatewayStatus
+			header.Set("Location", "http://example.invalid/")
+			response = receipts
+		default:
+			t.Fatal("unexpected host or followed redirect")
+		}
+		body, err := json.Marshal(response)
+		return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(strings.NewReader(string(body)))}, err
+	})}
+	fetch := func(q string, input ...libraryRow) []libraryFile {
+		t.Helper()
+		rows = input
+		req := httptest.NewRequest("GET", "/api/files/library?mode=files&offset=7&limit=3&"+q, nil)
+		req.Header.Set("Authorization", "Bearer browser")
+		req.Header.Set("Cookie", "browser=1")
+		w := httptest.NewRecorder()
+		FileLibrary(ctx, w, req)
+		var page struct {
+			Items []libraryFile `json:"items"`
+			Next  int           `json:"next_offset"`
+			More  bool          `json:"more"`
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &page) != nil ||
+			page.Next != 7+min(len(rows), 3) || page.More != (len(rows) > 3) {
+			t.Fatal("wrong raw pagination", w.Body.String())
+		}
+		for _, sensitive := range []string{"live_still", "stamp", "private:", indexKey, gatewayKey, "browser", dir} {
+			if strings.Contains(w.Body.String(), sensitive) {
+				t.Fatal("leaked private metadata")
+			}
+		}
+		return page.Items
+	}
+	fetch("", photo)
+	fetch("live=1", outside)
+	fetch("live=1&kind=video", video)
+	fetch("live=1&q="+url.QueryEscape("upload.mp4"), video)
+	if got := fetch("live=1", movie); len(got) != 0 {
+		t.Fatal("expected the inferred clip to be grouped with a photo on another page")
+	}
+	for _, filter := range []string{"companions=1", "live=1&kind=video", "live=1&q=other", "live=1&from=2025-01-01"} {
+		if got := fetch(filter, movie); len(got) != 1 || got[0].Path != movie.Path {
+			t.Fatal("unexpected inferred grouping", filter)
+		}
+	}
+	for _, still := range []libraryCompanion{
+		{outside.Path, outside.Size, outside.Modified + 1},
+		{outside.Path, outside.Size, 0},
+		{outside.Path, outside.Size + 1, outside.Modified},
+		{"missing.jpg", outside.Size, outside.Modified},
+		{other.Path, other.Size, other.Modified},
+	} {
+		v := movie
+		v.LiveStill = &still
+		if got := fetch("live=1", v); len(got) != 1 {
+			t.Fatal("hid movie for a missing, changed or out-of-folder still", still)
+		}
+	}
+	if calls != 0 {
+		t.Fatal("gateway called for unrelated rows")
+	}
+	overridden, unlinked := photo, other
+	overridden.LiveVideo = &libraryCompanion{inferred.Path, inferred.Size, inferred.Modified}
+	unlinked.LiveVideo = &libraryCompanion{video.Path, video.Size, video.Modified}
+	video.LiveStill = &libraryCompanion{other.Path, other.Size, other.Modified}
+	got := fetch("live=1&kind=all", video, overridden, unlinked, outside)
+	if len(got) != 2 || got[0].LiveVideo == nil || got[0].LiveVideo.Path != video.Path || got[1].LiveVideo != nil {
+		t.Fatal("explicit pair should override both inferred links", got)
+	}
+	if got = fetch("live=1", inferred); len(got) != 1 || got[0].Path != inferred.Path {
+		t.Fatal("the replaced inferred movie must remain visible, even on a separate page")
+	}
+	got = fetch("live=1&kind=all", inferred, video, overridden, outside)
+	if len(got) != 2 || got[0].Path != inferred.Path || got[1].LiveVideo == nil || got[1].LiveVideo.Path != video.Path {
+		t.Fatal("only the active companion should be hidden", got)
+	}
+	video.LiveStill = nil
+	got = fetch("live=1&kind=photo", legacy)
+	if len(got) != 1 || got[0].LiveVideo == nil || got[0].LiveVideo.Path != legacyVideo.Path || calls != 1 {
+		t.Fatal("legacy receipt or shared cache failed")
+	}
+	for _, filter := range []string{"kind=video", "q=upload", "from=2025-01-01", "until=2027-01-01"} {
+		if got := fetch("live=1&"+filter, video); len(got) != 1 {
+			t.Fatal("hid explicitly filtered video", filter)
+		}
+	}
+	v := video
+	v.LiveStamp = "changed"
+	p := photo
+	p.LiveStamp = "changed"
+	got = fetch("live=1", p, v)
+	if len(got) != 2 || got[0].LiveVideo != nil {
+		t.Fatal("stamp mismatch")
+	}
+	for _, mutate := range []func(*liveReceipt){
+		func(p *liveReceipt) { p.Video = "iPhone/b.m4v" },
+		func(p *liveReceipt) { p.Video = "Immich/album/../album/upload.mp4" },
+		func(p *liveReceipt) { p.VideoBytes++ },
+		func(p *liveReceipt) { p.PhotoModifiedMS++ },
+		func(p *liveReceipt) { p.VideoModifiedMS = 0 },
+	} {
+		uploadReceipts = new(receiptCache)
+		receipts[0] = receipt
+		mutate(&receipts[0])
+		got = fetch("live=1", photo, video)
+		if len(got) != 2 || got[0].LiveVideo != nil {
+			t.Fatal("accepted an invalid receipt", receipts[0])
+		}
+	}
+	receipts[0] = receipt
+	for _, status := range []int{302, 401, 503} {
+		uploadReceipts = new(receiptCache)
+		gatewayStatus = status
+		before := calls
+		got = fetch("live=1", photo, video)
+		if calls != before+1 || len(got) != 2 || got[0].LiveVideo != nil {
+			t.Fatal("gateway failure must leave ordinary rows available", status)
+		}
+	}
+	gatewayStatus = 200
+	uploadReceipts.until = time.Now().Add(-time.Second)
+	if got := fetch("live=1", video); len(got) != 0 {
+		t.Fatal("cache did not recover")
+	}
+	if err := os.Remove(filepath.Join(dir, video.Path)); err != nil {
+		t.Fatal(err)
+	}
+	got = fetch("live=1", photo)
+	if len(got) != 1 || got[0].LiveVideo != nil {
+		t.Fatal("cached receipt bypassed access check")
+	}
+	if err := os.Remove(filepath.Join(keys, "immich-admin.token")); err != nil {
+		t.Fatal(err)
+	}
+	if readReceipts(context.Background()) != nil {
+		t.Fatal("missing gateway configuration")
+	}
+}
+
+func TestReceiptResponseLimits(t *testing.T) {
+	old := libraryHTTP
+	t.Cleanup(func() { libraryHTTP = old })
+	keys := t.TempDir()
+	t.Setenv("FILESTASH_KEYS", keys)
+	key := strings.Repeat("K", 48)
+	if err := os.WriteFile(filepath.Join(keys, "immich-admin.token"), []byte(key), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var body string
+	var length int64
+	libraryHTTP = &http.Client{Transport: catalogTransport(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, ContentLength: length, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	for _, body = range []string{
+		"null", "[{}", "[] []", `[{"photo":"` + key + `"}]`,
+		"[" + strings.Repeat("{},", maxReceiptPairs) + "{}]",
+	} {
+		if readReceipts(context.Background()) != nil {
+			t.Fatal("accepted invalid or oversized response")
+		}
+	}
+	body = "[]"
+	length = maxReceiptBytes + 1
+	if readReceipts(context.Background()) != nil {
+		t.Fatal("ignored response size")
+	}
+	length = 2
+	if readReceipts(context.Background()) == nil {
+		t.Fatal("valid empty receipt list")
+	}
+}

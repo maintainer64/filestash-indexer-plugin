@@ -5,12 +5,16 @@ import { settingsGet, settingsSave } from "../../lib/store.js";
 import { get as config } from "../../model/config.js";
 import { loadCSS } from "../../helpers/loader.js";
 import { currentPath } from "./helper.js";
+import { livePhotos } from "./live_photo.js";
 import { createThing } from "./thing.js";
 import { createLink, gridSize } from "./ctrl_filesystem.js";
 import { toolbarIcons } from "./ctrl_submenu.js";
 import { setState } from "./state_config.js";
 
-export const init = () => loadCSS(import.meta.url, "./library.css");
+export const init = () => Promise.all([
+    loadCSS(import.meta.url, "./library.css"),
+    loadCSS(import.meta.url, "./live_photo.css"),
+]);
 const icons = toolbarIcons();
 const icon = key => '<img class="component_icon" alt="" draggable="false" src="data:image/svg+xml;base64,' + icons[key] + '"/>';
 const el = (tag, text) => {
@@ -230,6 +234,7 @@ export function renderLibrary(render) {
     const folder = cleanFolder(initial.get("folder"));
     const page = shell(copies);
     render(page);
+    const live = livePhotos({ russian: ru, clips: false });
     const find = key => page.querySelector("[data-" + key + "]");
     const items = find("items"), message = find("message"), caption = find("caption");
     const sortKeys = {created:tr("Created", "Дата создания"), modified:tr("Modified", "Дата изменения"), size:tr("Size", "Размер"), path:tr("Path", "Путь")};
@@ -335,6 +340,7 @@ export function renderLibrary(render) {
         wake();
     };
     onDestroy(() => {
+        live.stop();
         request?.abort();
         clearTimeout(debounce);
         clearTimeout(poll);
@@ -400,6 +406,7 @@ export function renderLibrary(render) {
     }, { root: page, rootMargin: "1000px 0px" });
 
     function collapse({node}) {
+        live.stop(node);
         if (!node.childElementCount || node.contains(document.activeElement)) return;
         node.style.height = node.getBoundingClientRect().height + "px";
         node.replaceChildren();
@@ -420,6 +427,7 @@ export function renderLibrary(render) {
         return slice;
     }
     function clearResults() {
+        live.stop();
         observer.disconnect();
         nearby.clear();
         slices.clear();
@@ -476,7 +484,9 @@ export function renderLibrary(render) {
                     prev = month;
                 }
                 const date = sort === "modified" ? file.modified_ms : file.created_ms;
-                section.append(entry(file.path, file.bytes, date, view));
+                const item = entry(file.path, file.bytes, date, view);
+                if (file.live_video) live.attach(item, file);
+                section.append(item);
             }
         }
         const node = slice.node;
@@ -568,7 +578,7 @@ export function renderLibrary(render) {
         const signal = request.signal;
         const offset = placeholder?.offset ?? nextOffset;
         const payload = copies ? {mode:"duplicates", limit, offset, snapshot} :
-            {mode:"files", limit, offset, folder, kind, q:term.value.trim(), order:asc?"asc":"desc", sort, recursive:deep,
+            {mode:"files", live:1, limit, offset, folder, kind, q:term.value.trim(), order:asc?"asc":"desc", sort, recursive:deep,
                 ...dateBounds(period)};
         message.replaceChildren(createElement('<component-icon name="loading"></component-icon>'));
         try {
@@ -665,6 +675,7 @@ export function renderLibrary(render) {
     }
     find("sort-button").onclick = () => dropdown(!drop.classList.contains("active"));
     find("layout").onclick = () => {
+        live.stop();
         view = view === "list" ? "grid" : "list";
         if (copies) settingsSave({view}, "duplicates");
         else setState("view",view);
@@ -689,7 +700,7 @@ export function renderLibrary(render) {
         else if (term.value) {term.value = "";load();}
     };
     page.onkeydown = e => {
-        if (e.key !== "Escape") return;
+        if (e.key !== "Escape" || live.stop()) return;
         if (!dates.hidden) {
             showDates(false);
             periodButton.focus();

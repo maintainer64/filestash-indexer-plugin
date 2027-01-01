@@ -25,6 +25,7 @@ import (
 // Only the indexer owns the schema, WAL, file selection and preview queue.
 type catalogReader struct {
 	db           *sql.DB
+	observer     *sql.Conn
 	indexDir     string
 	root, thumbs *os.File
 }
@@ -106,7 +107,7 @@ func openCatalog(db, root, thumbs string) (Library, error) {
 		c.root.Close()
 		return nil, err
 	}
-	c.db.SetMaxOpenConns(4)
+	c.db.SetMaxOpenConns(5)
 	var source, mode string
 	err = c.db.QueryRow(`SELECT root FROM library WHERE id=1`).Scan(&source)
 	if err == nil {
@@ -114,6 +115,10 @@ func openCatalog(db, root, thumbs string) (Library, error) {
 	}
 	if err == nil && (source != root || mode != "wal") {
 		err = errors.New("wrong library root or journal mode")
+	}
+	if err == nil {
+		// SQLite's data_version is comparable only on the same connection.
+		c.observer, err = c.db.Conn(context.Background())
 	}
 	if err != nil {
 		c.Close()
@@ -123,7 +128,16 @@ func openCatalog(db, root, thumbs string) (Library, error) {
 }
 
 func (c *catalogReader) Close() error {
+	if c.observer != nil {
+		c.observer.Close()
+	}
 	return errors.Join(c.db.Close(), c.root.Close(), c.thumbs.Close())
+}
+
+func (c *catalogReader) Version(ctx context.Context) (int64, error) {
+	var v int64
+	err := c.observer.QueryRowContext(ctx, "PRAGMA data_version").Scan(&v)
+	return v, err
 }
 
 // Resolve the active folder selection, exact dirty paths, dirty ancestors and
@@ -181,7 +195,13 @@ func (c *catalogReader) identify(a *Asset) {
 }
 
 func (c *catalogReader) List(ctx context.Context) ([]Asset, error) {
-	rows, err := c.db.QueryContext(ctx, catalogSelect+" ORDER BY created DESC, path DESC", c.root.Name())
+	// A pair and both eligible file versions must come from one WAL snapshot.
+	tx, err := c.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, catalogSelect+" ORDER BY created DESC, path DESC", c.root.Name())
 	if err != nil {
 		return nil, err
 	}
@@ -197,14 +217,22 @@ func (c *catalogReader) List(ctx context.Context) ([]Asset, error) {
 		}
 		assets = append(assets, a)
 	}
-	return assets, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := indexedPairs(ctx, tx, assets); err != nil {
+		return nil, err
+	}
+	return assets, tx.Commit()
 }
 
 // An asset from an earlier listing is never sufficient authority to open a file.
 func (c *catalogReader) current(ctx context.Context, a Asset) (string, error) {
 	row := c.db.QueryRowContext(ctx, catalogSelect+" AND path=?", c.root.Name(), a.Path)
 	now, key, err := c.scan(row)
-	a.Upload = uploadInfo{} // overlay is outside the read-only catalog
+	// Pairing can change independently of either physical file.
+	a.Upload = uploadInfo{}
+	a.indexedVideoID = ""
 	if err != nil || now != a {
 		return "", os.ErrNotExist
 	}

@@ -25,13 +25,17 @@ type catalog struct {
 	settings settingsState
 	notice   chan struct{}
 	work     chan struct{}
+	live     chan struct{}
 }
 type file struct {
-	Path                 string `json:"path"`
-	Kind                 string `json:"kind"`
-	Size                 int64  `json:"bytes"`
-	Created              int64  `json:"created_ms"`
-	Modified             int64  `json:"modified_ms"`
+	Path                 string      `json:"path"`
+	Kind                 string      `json:"kind"`
+	Size                 int64       `json:"bytes"`
+	Created              int64       `json:"created_ms"`
+	Modified             int64       `json:"modified_ms"`
+	LiveStill            *motionFile `json:"live_still,omitempty"`
+	LiveVideo            *motionFile `json:"live_video,omitempty"`
+	LiveStamp            string      `json:"live_stamp,omitempty"`
 	stamp, digest, thumb string
 	duplicate            bool
 }
@@ -81,7 +85,7 @@ func openCatalog(folder, state string) (*catalog, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &catalog{root: r, notice: make(chan struct{}, 1), work: make(chan struct{}, 1)}
+	c := &catalog{root: r, notice: make(chan struct{}, 1), work: make(chan struct{}, 1), live: make(chan struct{}, 1)}
 	if err = c.init(source, dest); err != nil {
 		c.close()
 		return nil, err
@@ -157,6 +161,9 @@ func (c *catalog) init(source, state string) error {
 		return errors.New("state belongs to a different library")
 	}
 	if err = c.initQueue(); err != nil {
+		return err
+	}
+	if err = c.initLive(); err != nil {
 		return err
 	}
 	return c.initSettings()

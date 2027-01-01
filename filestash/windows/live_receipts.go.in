@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package files
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"io/fs"
+	"net/http"
+	"os"
+	"path"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/mickael-kerjean/filestash/server/pkg/core"
+	"github.com/mickael-kerjean/filestash/server/pkg/deployment"
+)
+
+// Only libraryFile is sent to a browser. The stamp binds the indexed row to
+// a specific upload, even after replacement with the same size and mtime.
+type libraryRow struct {
+	libraryFile
+	LiveStamp string            `json:"live_stamp"`
+	LiveStill *libraryCompanion `json:"live_still,omitempty"`
+}
+
+type liveReceipt struct {
+	Photo           string `json:"photo"`
+	Video           string `json:"video"`
+	PhotoStamp      string `json:"photo_stamp"`
+	VideoStamp      string `json:"video_stamp"`
+	PhotoBytes      int64  `json:"photo_bytes"`
+	VideoBytes      int64  `json:"video_bytes"`
+	PhotoModifiedMS int64  `json:"photo_modified_ms"`
+	VideoModifiedMS int64  `json:"video_modified_ms"`
+}
+
+func liveVideoPath(p string) bool {
+	switch strings.ToLower(path.Ext(p)) {
+	case ".mov", ".mp4", ".m4v":
+		return true
+	}
+	return false
+}
+
+func livePhotoPath(p string) bool {
+	switch strings.ToLower(path.Ext(p)) {
+	case ".jpg", ".jpeg", ".jfif", ".heic", ".heif", ".png", ".webp", ".gif":
+		return true
+	}
+	return false
+}
+
+func uploadPath(p string) bool {
+	return strings.HasPrefix(p, "Immich/") || strings.HasPrefix(p, "iPhone/")
+}
+
+// Only a video with a readable, current still may disappear from All.
+// Resolve both directions from the same receipt snapshot, even if the
+// indexer put the other file outside this page.
+func (row *libraryRow) resolveLive(ctx *core.App, collapse bool, receipts func() map[string]*liveReceipt) (hide bool) {
+	if row.Kind != "photo" && !(row.Kind == "video" && collapse) {
+		return false
+	}
+	var pairs map[string]*liveReceipt
+	if row.LiveStamp != "" && uploadPath(row.Path) {
+		pairs = receipts()
+	}
+	p := pairs[row.Path]
+	if row.Kind == "video" {
+		if p != nil && p.Video == row.Path && p.VideoStamp == row.LiveStamp &&
+			p.VideoBytes == row.Size && p.VideoModifiedMS == row.Modified {
+			return libraryVisible(ctx, p.Photo, p.PhotoBytes, p.PhotoModifiedMS)
+		}
+		s := row.LiveStill
+		if s == nil || row.Modified == 0 || row.Size <= 0 || s.Modified == 0 || s.Size <= 0 ||
+			!liveVideoPath(row.Path) || !livePhotoPath(s.Path) || path.Dir(s.Path) != path.Dir(row.Path) {
+			return false
+		}
+		if replacement := pairs[s.Path]; replacement != nil && replacement.Photo == s.Path &&
+			replacement.PhotoBytes == s.Size && replacement.PhotoModifiedMS == s.Modified && replacement.Video != row.Path {
+			return false
+		}
+		return libraryVisible(ctx, s.Path, s.Size, s.Modified)
+	}
+	if p != nil && p.Photo == row.Path && p.PhotoStamp == row.LiveStamp &&
+		p.PhotoBytes == row.Size && p.PhotoModifiedMS == row.Modified {
+		// The caller verifies this candidate just like an inferred companion.
+		row.LiveVideo = &libraryCompanion{Path: p.Video, Size: p.VideoBytes, Modified: p.VideoModifiedMS}
+	} else if v := row.LiveVideo; v != nil {
+		// An explicit upload can claim another picture's inferred video.
+		if owner := pairs[v.Path]; owner != nil && owner.Video == v.Path && owner.Photo != row.Path &&
+			owner.VideoBytes == v.Size && owner.VideoModifiedMS == v.Modified {
+			row.LiveVideo = nil
+		}
+	}
+	return false
+}
+
+type receiptCache struct {
+	sync.Mutex
+	until time.Time
+	pairs map[string]*liveReceipt
+}
+
+var uploadReceipts = &receiptCache{}
+
+func (c *receiptCache) get(ctx context.Context) map[string]*liveReceipt {
+	c.Lock()
+	defer c.Unlock()
+	if time.Now().Before(c.until) {
+		return c.pairs
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	pairs := readReceipts(ctx)
+	if ctx.Err() != nil {
+		return nil // A canceled search should not populate the shared cache.
+	}
+	c.pairs = pairs
+	c.until = time.Now().Add(30 * time.Second)
+	if pairs == nil {
+		c.until = time.Now().Add(5 * time.Second)
+	}
+	return pairs
+}
+
+const maxReceiptBytes = 16 << 20
+const maxReceiptPairs = 50000
+
+func readReceipts(ctx context.Context) map[string]*liveReceipt {
+	file := deployment.KeyFile("immich-admin.token")
+	st, err := os.Lstat(file)
+	if err != nil || !st.Mode().IsRegular() || st.Size() > 256 {
+		return nil
+	}
+	key, err := os.ReadFile(file)
+	key = bytes.TrimSpace(key)
+	if err != nil || len(key) < 32 || bytes.ContainsAny(key, " \r\n\t") {
+		return nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:8340/v1/admin/live-pairs", nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("Authorization", "Bearer "+string(key))
+	// Reuse the proxy-free transport, never the incoming request or its headers.
+	client := http.Client{
+		Transport: libraryHTTP.Transport, Timeout: 2 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.ContentLength > maxReceiptBytes {
+		return nil
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxReceiptBytes+1))
+	if err != nil || len(data) > maxReceiptBytes || bytes.Contains(data, key) {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if start, err := dec.Token(); err != nil || start != json.Delim('[') {
+		return nil
+	}
+	pairs := make(map[string]*liveReceipt)
+	for i := 0; dec.More(); i++ {
+		var p liveReceipt
+		if i >= maxReceiptPairs || dec.Decode(&p) != nil {
+			return nil
+		}
+		if !uploadPath(p.Photo) || !fs.ValidPath(p.Photo) || !fs.ValidPath(p.Video) ||
+			strings.ContainsAny(p.Photo, "\\:\x00") || strings.ContainsAny(p.Video, "\\:\x00") ||
+			path.Dir(p.Photo) != path.Dir(p.Video) || !livePhotoPath(p.Photo) || !liveVideoPath(p.Video) ||
+			p.PhotoStamp == "" || p.VideoStamp == "" || p.PhotoBytes <= 0 || p.VideoBytes <= 0 ||
+			p.PhotoModifiedMS == 0 || p.VideoModifiedMS == 0 {
+			continue
+		}
+		pairs[p.Photo], pairs[p.Video] = &p, &p
+	}
+	if end, err := dec.Token(); err != nil || end != json.Delim(']') {
+		return nil
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil
+	}
+	return pairs
+}

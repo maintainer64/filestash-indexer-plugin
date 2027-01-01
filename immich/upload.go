@@ -79,9 +79,11 @@ func (v *viewServer) upload(w http.ResponseWriter, r *http.Request, session *ses
 		reject(w, 503)
 		return
 	}
-	// Allow the watcher to settle. Refresh on demand, never per thumbnail.
+	// A retry can add a link or recover a receipt without a catalog change.
 	v.mu.Lock()
-	v.recentUpload = time.Now()
+	if i, cached := v.cache.lookup[asset.ID]; cached && (v.cache.items[i].Upload.Owner == "" || form.LiveID != "") {
+		v.loaded = time.Time{}
+	}
 	v.mu.Unlock()
 	status := "created"
 	code = 201

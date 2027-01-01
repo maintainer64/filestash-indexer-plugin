@@ -152,7 +152,7 @@ index 04d3afb..a6794a2 100644
      const checked = isSelected(n);
      if (permissions && permissions.can_move !== false) $thing.setAttribute("draggable", "true");
 diff --git a/server/pkg/frontend/static.go b/server/pkg/frontend/static.go
-index 8aba205..c8c390d 100644
+index 8aba205..4738c0a 100644
 --- a/server/pkg/frontend/static.go
 +++ b/server/pkg/frontend/static.go
 @@ -77,5 +77,5 @@ func ServeFrontofficeHandler(ctx *App, res http.ResponseWriter, req *http.Reques
@@ -162,11 +162,13 @@ index 8aba205..c8c390d 100644
 +		url != "/library" && url != "/login" && url != "/logout" && strings.HasPrefix(url, "/tags") == false {
  		NotFoundHandler(ctx, res, req)
  		return
-@@ -363,4 +363,6 @@ var preload = [][]string{
+@@ -363,4 +363,8 @@ var preload = [][]string{
  		"/assets/" + BUILD_REF + "/pages/ctrl_filespage.js",
  		"/assets/" + BUILD_REF + "/pages/ctrl_filespage.css",
 +		"/assets/" + BUILD_REF + "/pages/filespage/library.js",
 +		"/assets/" + BUILD_REF + "/pages/filespage/library.css",
++		"/assets/" + BUILD_REF + "/pages/filespage/live_photo.js",
++		"/assets/" + BUILD_REF + "/pages/filespage/live_photo.css",
  		"/assets/" + BUILD_REF + "/pages/filespage/model_acl.js",
  		"/assets/" + BUILD_REF + "/pages/filespage/ctrl_filesystem.js",
 diff --git a/server/plugin/index.go b/server/plugin/index.go

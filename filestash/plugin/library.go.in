@@ -18,10 +18,16 @@ import (
 )
 
 type libraryFile struct {
+	Path      string        `json:"path"`
+	Kind      string        `json:"kind"`
+	Size      int64         `json:"bytes"`
+	Created   int64         `json:"created_ms"`
+	Modified  int64         `json:"modified_ms"`
+	LiveVideo *libraryVideo `json:"live_video,omitempty"`
+}
+type libraryVideo struct {
 	Path     string `json:"path"`
-	Kind     string `json:"kind"`
 	Size     int64  `json:"bytes"`
-	Created  int64  `json:"created_ms"`
 	Modified int64  `json:"modified_ms"`
 }
 type libraryCopies struct {
@@ -159,6 +165,10 @@ func (l *library) handle(ctx *App, w http.ResponseWriter, r *http.Request) {
 		// Advance by raw rows, never by the number of visible items.
 		q.Set("offset", strconv.Itoa(offset))
 		if mode == "files" {
+			live := query.Get("live") == "1"
+			if live {
+				q.Set("live", "1")
+			}
 			for _, name := range []string{"kind", "folder", "sort", "order", "recursive", "q"} {
 				q.Set(name, query.Get(name))
 			}
@@ -184,6 +194,13 @@ func (l *library) handle(ctx *App, w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				if libraryVisible(ctx, f.Path, f.Size, f.Modified) {
+					// A missing or changed companion must not hide a readable photo.
+					// A zero timestamp would skip the version check in libraryVisible.
+					if v := f.LiveVideo; v != nil && (!live || f.Kind != "photo" || f.Modified == 0 ||
+						v.Modified == 0 || v.Size <= 0 || !strings.HasSuffix(strings.ToLower(v.Path), ".mov") ||
+						!libraryVisible(ctx, v.Path, v.Size, v.Modified)) {
+						f.LiveVideo = nil
+					}
 					visible = append(visible, f)
 				}
 			}

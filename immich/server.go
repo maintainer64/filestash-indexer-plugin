@@ -11,13 +11,18 @@ import (
 )
 
 type viewServer struct {
-	db           Library
-	uploads      *uploadStore
-	recentUpload time.Time
-	auth         *authStore
-	origins      map[string]string
-	mu           sync.Mutex
-	loaded       time.Time
+	db      Library
+	uploads *uploadStore
+	auth    *authStore
+	origins map[string]string
+	mu      sync.Mutex
+	loaded  time.Time
+	version int64
+	cache   viewSnapshot
+}
+
+type viewSnapshot struct {
+	receiptPairs []livePair
 	items        []Asset
 	lookup       map[string]int
 }
@@ -25,33 +30,39 @@ type viewServer struct {
 func reject(w http.ResponseWriter, code int) {
 	respond(w, code, map[string]any{"statusCode": code, "message": http.StatusText(code), "error": http.StatusText(code)})
 }
-func (v *viewServer) snapshot(ctx context.Context, id string) ([]Asset, Asset, error) {
+func (v *viewServer) snapshot(ctx context.Context, mediaID string) (viewSnapshot, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	// No background scan. The cache is only an ID-to-path lookup. The library
-	// independently revalidates each file's scope and stamp before opening it.
-	if time.Since(v.loaded) > time.Minute || (time.Since(v.recentUpload) < time.Minute && time.Since(v.loaded) > 5*time.Second) {
-		items, err := v.db.List(ctx)
-		if err != nil {
-			return nil, Asset{}, err
-		}
-		ids := make(map[string]int, len(items))
-		for i := range items {
-			ids[items[i].ID] = i
-		}
-		if v.uploads != nil {
-			if err := v.uploads.decorate(ctx, items, ids); err != nil {
-				return nil, Asset{}, err
-			}
-		}
-		v.lookup = ids
-		v.items = items
-		v.loaded = time.Now()
+	// Check for commits before metadata requests. A thumbnail or range request
+	// only needs the ID lookup, as the library revalidates the file on open.
+	expired := time.Since(v.loaded) > time.Minute
+	if _, known := v.cache.lookup[mediaID]; mediaID != "" && known && !expired {
+		return v.cache, nil
 	}
-	if i, ok := v.lookup[id]; ok {
-		return v.items, v.items[i], nil
+	version, err := v.db.Version(ctx)
+	if err != nil {
+		return viewSnapshot{}, err
 	}
-	return v.items, Asset{}, nil
+	if !expired && v.version == version {
+		return v.cache, nil
+	}
+	items, err := v.db.List(ctx)
+	if err != nil {
+		return viewSnapshot{}, err
+	}
+	ids := make(map[string]int, len(items))
+	for i := range items {
+		ids[items[i].ID] = i
+	}
+	if v.uploads != nil {
+		if err := v.uploads.decorate(ctx, items, ids); err != nil {
+			return viewSnapshot{}, err
+		}
+	}
+	s := viewSnapshot{items: items, lookup: ids}
+	s.linkLivePhotos()
+	v.cache, v.version, v.loaded = s, version, time.Now()
+	return s, nil
 }
 func allowed(method, path string) bool {
 	switch method {
@@ -140,12 +151,12 @@ func (v *viewServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	var items []Asset
 	if r.Method == http.MethodPost && (path == "/api/sync/stream" || path == "/api/search/metadata") || path == "/api/assets/statistics" {
-		var err error
-		items, _, err = v.snapshot(r.Context(), "")
+		snapshot, err := v.snapshot(r.Context(), "")
 		if err != nil {
 			reject(w, 503)
 			return
 		}
+		items = snapshot.items
 		if path == "/api/sync/stream" {
 			s.sync.handle(w, r, items, s.u)
 			return
@@ -162,13 +173,22 @@ func (v *viewServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			reject(w, 404)
 			return
 		}
-		_, a, err := v.snapshot(r.Context(), id)
+		mediaID := id
+		if op == "" {
+			mediaID = ""
+		}
+		snapshot, err := v.snapshot(r.Context(), mediaID)
 		if err != nil {
 			reject(w, 503)
 			return
 		}
-		if a.ID == "" && op == "" && v.uploads != nil && livePhotoID.MatchString(id) && v.uploads.inScope(r.Context()) == nil {
+		var a Asset
+		if i, ok := snapshot.lookup[id]; ok {
+			a = snapshot.items[i]
+		} else if op == "" && v.uploads != nil && livePhotoID.MatchString(id) && v.uploads.inScope(r.Context()) == nil {
 			a, _ = v.uploads.receipt(s.u.ID, id, "")
+			// Pending uploads have a checksum but no playable pair yet.
+			a.Upload.LiveID = ""
 		}
 		if a.ID == "" {
 			reject(w, 404)

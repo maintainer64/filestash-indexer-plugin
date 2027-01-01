@@ -97,6 +97,12 @@ Check `nginx -t` before reloading. Confirm that `/admin` returns 403 from a clie
 
 ## 4. Test with sample files
 
+In **Лента → Все** without search or date filters, a recognized Live Photo appears once. In either layout, tap **LIVE** or focus the button and press Enter or Space to play the muted video. Press it again or use Esc to stop. The feed requests the movie only when you press **LIVE**. For unsupported codecs it tries the existing FFmpeg preview, then offers **Открыть видео** if the preview fails. Clicking the picture still opens it in a new tab. Choose **Видео** to browse the videos separately. Grouping leaves both originals, file counts and duplicate reports unchanged.
+
+Keep the photo and video together in one folder. The indexer recognizes matching Apple identifiers. For uploads under `Immich/` and older `iPhone/` folders, a confirmed [Immich View](../../immich/README.md) upload takes precedence. To enable this, give both services the same `immich-admin.token` file. Keep port 8340 on loopback and outside the proxy. Filestash requests pair metadata from `GET /v1/admin/live-pairs` only for eligible feed rows. The browser receives only the permitted video's relative path, size and modification time alongside the photo.
+
+Filestash reuses the metadata for 30 seconds and checks file access on every page. If the gateway is unavailable, takes over two seconds, or returns more than 50,000 pairs or 16 MiB, the feed continues with the indexer alone. It can retry on another page request after five seconds.
+
 1. Sign in to the site. Open `/library`, filter by date and verify the full relative paths. Open a photo, a short video and a document. HEIC and HEIF previews require HEVC content. Office previews run in an isolated browser frame and require HTTPS. The first Office preview may download a large local WebAssembly bundle.
 2. Check [Indexer](http://127.0.0.1:8334/admin/indexer). The thumbnail worker consumes the indexer's queue. The default disk budget is 12 GiB, adjustable from 1 to 20 GiB. It stores JPEG previews up to 400 pixels. If the dedicated cache is omitted, previews use memory. Use the same persistent directory for Immich View and MCP preview access. Clearing the thumbnail cache resets its queue. A full index rebuild can read substantial data.
 3. Check [MCP tokens](http://127.0.0.1:8334/admin/mcp) and [Immich](http://127.0.0.1:8334/admin/immich) only for services you enabled. Start Immich in viewing mode. Test mobile uploads with a disposable file before allowing a shared account to upload.

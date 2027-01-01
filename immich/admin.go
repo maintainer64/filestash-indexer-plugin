@@ -107,17 +107,32 @@ func readAdminToken(file string) (string, error) {
 
 // The web client only talks to Filestash AdminOnly. Keep this second listener
 // outside the reverse proxy. It denies all cookies, including Immich sessions.
-func (s *uploadStore) adminHandler(key string) http.Handler {
+func (v *viewServer) adminHandler(key string) http.Handler {
+	s := v.uploads
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		ip, _, err := net.SplitHostPort(r.RemoteAddr)
+		pairs := r.URL.Path == "/v1/admin/live-pairs"
 		if err != nil || !net.ParseIP(ip).IsLoopback() || r.Host != adminListen ||
-			r.URL.Path != "/v1/admin/immich" || r.URL.RawQuery != "" || r.Header.Get("Origin") != "" ||
+			(!pairs && r.URL.Path != "/v1/admin/immich") || r.URL.RawQuery != "" || r.Header.Get("Origin") != "" ||
 			r.Header.Get("Cookie") != "" || r.Header.Get("X-Forwarded-For") != "" ||
 			len(r.Header.Values("Authorization")) != 1 || len(key) < 32 ||
 			subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+key)) != 1 {
 			reject(w, 403)
+			return
+		}
+		if pairs {
+			if r.Method != http.MethodGet {
+				reject(w, 405)
+				return
+			}
+			snapshot, err := v.snapshot(r.Context(), "")
+			if err != nil {
+				reject(w, 503)
+				return
+			}
+			respond(w, 200, snapshot.receiptPairs)
 			return
 		}
 		switch r.Method {

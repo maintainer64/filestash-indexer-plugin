@@ -68,6 +68,8 @@ $env:FILESTASH_PATH = "$HOME\filestash-state"
 2. In **Storage**, enable **Local**, save and open [the file manager](http://127.0.0.1:8334/). Sign in with the admin password or a distinct `LOCAL_BACKEND_SECRET` supplied privately to the Filestash process. Never reuse either service token as a password. The local-only profile maps `/` to the configured library.
 3. Open **Feed** from a folder or go to [/library](http://127.0.0.1:8334/library). Search, filter by kind, include subfolders and change list or grid view. **Dates** includes both end dates. Created and modified dates use your browser's time zone. Filename dates use the initial `YYYY-MM-DD` in a name. **Duplicates** shows groups across the indexed folders. Extra logical bytes can exceed the disk space you would recover. Reload the report after the index changes. Controls use Russian for Russian browser locales and English otherwise.
 
+In **All** without search or date filters, a recognized Live Photo appears once with a **LIVE** button. Keep the photo and MOV with matching Apple identifiers in the same folder. Click or tap the button, or focus it and press Enter or Space, to play the muted video in the grid or list. Press it again or use Esc to stop. Selecting the photo still opens the picture. If the browser cannot play the movie, use **Open video** to access the original. Choose **Videos** to browse the MOV files separately. Grouping leaves the original files, file counts and duplicate report unchanged.
+
 If the indexer uses another `--port`, set `FILESTASH_INDEXER_PORT` to that port. The default is `8335`. Restart Filestash after changing the environment or rotating a token.
 
 ### Optional admin controls

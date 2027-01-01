@@ -440,7 +440,7 @@ index d8c2a3a6cec5a60f752d0639ee421f7393906270..fb3a13b41a74b90bbefdbd086a0e6059
  
  	if req.Method == http.MethodHead {
 diff --git a/server/pkg/frontend/static.go b/server/pkg/frontend/static.go
-index 8aba205f96cbd457b6b7fd4b93726915d6218b65..c8c390d0d702f8c787e695d942d50e425cb19bc9 100644
+index 8aba205f96cbd457b6b7fd4b93726915d6218b65..4738c0a8a8e927c6e845d31db032e4da3395faa3 100644
 --- a/server/pkg/frontend/static.go
 +++ b/server/pkg/frontend/static.go
 @@ -76,7 +76,7 @@ func ServeFrontofficeHandler(ctx *App, res http.ResponseWriter, req *http.Reques
@@ -452,12 +452,14 @@ index 8aba205f96cbd457b6b7fd4b93726915d6218b65..c8c390d0d702f8c787e695d942d50e42
  		NotFoundHandler(ctx, res, req)
  		return
  	}
-@@ -362,6 +362,8 @@ var preload = [][]string{
+@@ -362,6 +362,10 @@ var preload = [][]string{
  	{
  		"/assets/" + BUILD_REF + "/pages/ctrl_filespage.js",
  		"/assets/" + BUILD_REF + "/pages/ctrl_filespage.css",
 +		"/assets/" + BUILD_REF + "/pages/filespage/library.js",
 +		"/assets/" + BUILD_REF + "/pages/filespage/library.css",
++		"/assets/" + BUILD_REF + "/pages/filespage/live_photo.js",
++		"/assets/" + BUILD_REF + "/pages/filespage/live_photo.css",
  		"/assets/" + BUILD_REF + "/pages/filespage/model_acl.js",
  		"/assets/" + BUILD_REF + "/pages/filespage/ctrl_filesystem.js",
  		"/assets/" + BUILD_REF + "/pages/filespage/ctrl_filesystem.css",

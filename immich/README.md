@@ -30,7 +30,15 @@ thumbs="$HOME/.example-previews"
 ./immich-view check --root "$root" --db "$state/catalog.sqlite" --thumbnails "$thumbs"
 ```
 
-The command reports photo and video counts and how many of the first ten items have cached previews. A cache miss returns 404 on the thumbnail route. It never triggers a read of the original. The cache holds JPEG previews up to 400 pixels per side. If you use the Windows Filestash profile, pass the same cache directory as `FILESTASH_THUMBNAILS`. The standalone preview builder supports a subset of image formats.
+The command reports visible photo and video counts, how many of the first ten visible items have cached previews and the number of Live Photos (`livePhotos`, included in `photos`). A cache miss returns 404 on the thumbnail route. It never triggers a read of the original. The cache holds JPEG previews up to 400 pixels per side. If you use the Windows Filestash profile, pass the same cache directory as `FILESTASH_THUMBNAILS`. The standalone preview builder supports a subset of image formats.
+
+### Live Photos already in the library
+
+Keep both original files in the same folder. An indexer with the `live_pairs` view can recognize a still and a video by their matching embedded Apple content identifier. The filenames can differ. Matching names alone are insufficient. The gateway uses the indexer's results in viewing mode as well as upload mode. Older catalogs still support pairs recorded by the uploader.
+
+The timeline, statistics and search show one photo for each pair. Use `{"isMotion":true}` with `POST /api/search/metadata` to find Live Photos. The photo's `livePhotoVideoId` points to a hidden video that syncs with the app. A signed-in client can play the original clip with `GET /api/assets/<video-id>/video/playback`, including HTTP byte ranges. The photo's original remains available separately.
+
+Both files must be in the selected folders, fully indexed and at their recorded versions. A pending folder move, missing file or replacement can temporarily remove a link. After the indexer finishes, sync again. Explicit upload links take priority over inferred matches while both upload receipts are current.
 
 ## 2. Configure login and run the service
 
@@ -106,7 +114,9 @@ Append the following flags to both `check` and `serve`. The first two must be su
 
 A fresh store starts in viewing mode. In the [Windows Filestash profile](../filestash/windows/README.md), point `--admin-token` at the same `immich-admin.token` file under `FILESTASH_KEYS` and use the local Immich admin page to change modes. Without Filestash, use the loopback API directly.
 
-The API accepts only `GET` and `POST` on `http://127.0.0.1:8340/v1/admin/immich` with a single bearer header, no cookies, Origin, forwarded client IP or query. GET returns the settings. POST the complete JSON object with the current `revision` and `Content-Type: application/json`. For example, if GET returned revision 1, this enables uploads.
+Both control endpoints require a single bearer header and reject cookies, Origin, forwarded client IP and query parameters. `GET http://127.0.0.1:8340/v1/admin/live-pairs` lets the local Filestash backend read current same-account upload pairs. It returns a JSON array with library-relative `photo` and `video` paths, `photo_stamp`, `video_stamp`, `photo_bytes`, `video_bytes`, `photo_modified_ms` and `video_modified_ms`. The endpoint uses catalog and receipt data only and omits inferred pairs. Keep it private because the paths can identify users and folders.
+
+Use `GET http://127.0.0.1:8340/v1/admin/immich` to read settings. POST the complete JSON object to that URL with the current `revision` and `Content-Type: application/json`. For example, if GET returned revision 1, this enables uploads.
 
 ```json
 {"enabled":true,"uploads":true,"folder":"Immich","layout":"quarter","revision":1}
@@ -116,8 +126,8 @@ Set `uploads` to false to return to viewing mode. Set both booleans to false to 
 
 - Only authenticated `POST /api/assets` adds files. Manual uploads and automatic backup use the same endpoint. Disable backup in the app for manual uploads. The service cannot erase or overwrite media. Keep an independent verified backup before freeing space on the phone.
 - The destination is `Immich/<account>/<year>/Q1` through `Q4`. One optional subfolder under `Immich` is allowed. Use `"layout":"month"` for `01`–`12`. The server uses the phone's `fileCreatedAt` in the server's local timezone. Changing the layout leaves existing files in place. On Linux, the indexer uses the file modification time for the timeline. Edited media may therefore appear under a different date in the timeline.
-- Supported uploads are HEIC, HEIF, JPEG, PNG, WebP, GIF, MOV, MP4 and M4V. Live Photos use a still and a separate motion file. Retry interrupted pairs. The maximum is 8 GiB per file and three concurrent transfers. New uploads require at least 34 GiB free. After a crash, inspect any `iv-*.part` files with the service stopped.
-- Published files appear after indexing. Windows watches for changes by default. On Linux and macOS, request [reconciliation](../docs/api.md#administration) or restart the indexer. The timeline refreshes on demand and may cache metadata for a minute. Media reads recheck the indexed scope and version.
+- Supported uploads are HEIC, HEIF, JPEG, PNG, WebP, GIF, MOV, MP4 and M4V. For a Live Photo, upload the motion video first, then send its ID as `livePhotoVideoId` with the still under the same account. Retrying the still can attach a missing motion clip or repair a link after the video is restored. The maximum is 8 GiB per file and three concurrent transfers. New uploads require at least 34 GiB free. After a crash, inspect any `iv-*.part` files with the service stopped.
+- Published files appear after indexing. Windows watches for changes by default. On Linux and macOS, request [reconciliation](../docs/api.md#administration) or restart the indexer. Metadata requests check for catalog changes on demand. Media reads recheck the indexed scope and version.
 
 ## Existing data and upgrades
 

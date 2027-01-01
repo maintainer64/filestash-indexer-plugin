@@ -15,6 +15,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	. "github.com/mickael-kerjean/filestash/server/pkg/core"
@@ -31,10 +32,16 @@ var libraryHTTP = &http.Client{
 }
 
 type libraryFile struct {
+	Path      string            `json:"path"`
+	Kind      string            `json:"kind"`
+	Size      int64             `json:"bytes"`
+	Created   int64             `json:"created_ms"`
+	Modified  int64             `json:"modified_ms"`
+	LiveVideo *libraryCompanion `json:"live_video,omitempty"`
+}
+type libraryCompanion struct {
 	Path     string `json:"path"`
-	Kind     string `json:"kind"`
 	Size     int64  `json:"bytes"`
-	Created  int64  `json:"created_ms"`
 	Modified int64  `json:"modified_ms"`
 }
 type libraryCopies struct {
@@ -229,6 +236,10 @@ func FileLibrary(ctx *App, w http.ResponseWriter, r *http.Request) {
 		// Advance by raw rows, never by the number of visible items.
 		q.Set("offset", strconv.Itoa(offset))
 		if mode == "files" {
+			live := query.Get("live") == "1"
+			if live {
+				q.Set("live", "1")
+			}
 			for _, name := range []string{"kind", "folder", "sort", "order", "recursive", "q"} {
 				q.Set(name, query.Get(name))
 			}
@@ -236,21 +247,43 @@ func FileLibrary(ctx *App, w http.ResponseWriter, r *http.Request) {
 				SendErrorResult(w, ErrNotValid)
 				return
 			}
+			// Keep both rows until the active pairing and access to its still
+			// are known. An upload may replace a metadata match on another page.
+			collapse := live && (q.Get("kind") == "" || q.Get("kind") == "all") &&
+				strings.TrimSpace(q.Get("q")) == "" && q.Get("from") == "" && q.Get("until") == ""
+			if collapse {
+				q.Set("companions", "1")
+			}
 			q.Set("limit", strconv.Itoa(limit+1))
-			var rows []libraryFile
+			var rows []libraryRow
 			err = libraryGet(r.Context(), mode, q, &rows)
+			if err != nil {
+				break
+			}
 			more := len(rows) > limit
 			if more {
 				rows = rows[:limit]
 			}
 			visible := make([]libraryFile, 0, len(rows))
-			for _, f := range rows {
+			receipts := sync.OnceValue(func() map[string]*liveReceipt { return uploadReceipts.get(r.Context()) })
+			for _, row := range rows {
 				// A new search aborts the previous page. Stop touching the HDD
 				// immediately, but always recheck access on a live request.
 				if r.Context().Err() != nil {
 					return
 				}
-				if libraryVisible(ctx, f.Path, f.Size, f.Modified) {
+				if libraryVisible(ctx, row.Path, row.Size, row.Modified) {
+					if live && row.resolveLive(ctx, collapse, receipts) {
+						continue
+					}
+					f := row.libraryFile
+					// A missing or changed companion must not hide a readable photo.
+					// A zero timestamp would skip the version check in libraryVisible.
+					if v := f.LiveVideo; v != nil && (!live || f.Kind != "photo" || f.Modified == 0 ||
+						v.Modified == 0 || v.Size <= 0 || !liveVideoPath(v.Path) || path.Dir(v.Path) != path.Dir(f.Path) ||
+						!libraryVisible(ctx, v.Path, v.Size, v.Modified)) {
+						f.LiveVideo = nil
+					}
 					visible = append(visible, f)
 				}
 			}

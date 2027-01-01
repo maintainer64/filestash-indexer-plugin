@@ -52,6 +52,13 @@ func (c *catalog) metrics(w http.ResponseWriter, r *http.Request) {
 		watch = 1
 	}
 	fmt.Fprintf(w, "library_watch_active %d\nlibrary_last_reconcile_timestamp_seconds %d\nlibrary_queue_paths %d\nlibrary_queue_thumbnails %d\nlibrary_queue_removals %d\nlibrary_queue_retries %d\nlibrary_path_deferrals_total %d\n", watch, c.observed.reconciled.Load(), events, pending, remove, retry, c.observed.deferred.Load())
+	var pairs, movies, photos int
+	if err := c.db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM live_pairs),
+ (SELECT count(*) FROM live_parts WHERE movie=1 AND content IS NULL AND stamp<>''),
+ (SELECT count(*) FROM live_parts WHERE movie=0 AND content IS NULL AND stamp<>'' AND folder IN
+  (SELECT folder FROM live_parts WHERE movie=1 AND content>''))`).Scan(&pairs, &movies, &photos); err == nil {
+		fmt.Fprintf(w, "library_live_photos %d\nlibrary_live_metadata_pending %d\n", pairs, movies+photos)
+	}
 	if s == nil {
 		return
 	}

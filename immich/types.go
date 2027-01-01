@@ -14,8 +14,10 @@ type Asset struct {
 	Created, Modified                     time.Time
 	Size                                  int64
 	Upload                                uploadInfo
+	indexedVideoID                        string
 }
 type Library interface {
+	Version(context.Context) (int64, error)
 	List(context.Context) ([]Asset, error)
 	Thumbnail(context.Context, Asset) ([]byte, error)
 	Original(context.Context, Asset) (*os.File, error)

@@ -62,6 +62,7 @@ func (c *catalog) reconcile(ctx context.Context) error {
 			return err
 		}
 	}
+	wake(c.live)
 	c.observed.reconciled.Store(time.Now().Unix())
 	log.Printf("files=%d groups=%d skipped=%d", report.Files, report.Groups, report.Skipped)
 	return nil
@@ -106,6 +107,9 @@ func (c *catalog) events(ctx context.Context) error {
 		}
 		c.observed.running.Store(true)
 		err = c.apply(ctx, jobs)
+		if err == nil {
+			wake(c.live)
+		}
 		c.observed.running.Store(false)
 		if errors.Is(err, errFoldersChanged) {
 			full = true

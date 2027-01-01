@@ -23,6 +23,11 @@ func (c *catalog) publish(ctx context.Context, files []file, old map[string]file
 		return e
 	}
 	defer put.Close()
+	live, e := tx.PrepareContext(ctx, queueLive)
+	if e != nil {
+		return e
+	}
+	defer live.Close()
 	affected := map[string]int64{}
 	changed := false
 	for _, v := range files {
@@ -32,6 +37,9 @@ func (c *catalog) publish(ctx context.Context, files []file, old map[string]file
 			continue
 		}
 		changed = true
+		if e = putLive(ctx, live, v); e != nil {
+			return e
+		}
 		// A verification-only batch cannot change an already published key.
 		if old != nil && v.thumb != prev.thumb {
 			if prev.thumb != "" {
@@ -99,7 +107,8 @@ func (c *catalog) publish(ctx context.Context, files []file, old map[string]file
 	if _, e = tx.ExecContext(ctx, "UPDATE library SET report=? WHERE id=1", string(data)); e != nil {
 		return e
 	}
-	if e = tx.Commit(); e == nil && len(affected) > 0 {
+	e = tx.Commit()
+	if e == nil && len(affected) > 0 {
 		wake(c.notice)
 	}
 	return e

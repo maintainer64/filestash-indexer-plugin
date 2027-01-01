@@ -67,12 +67,35 @@ func page(q url.Values) (limit, offset int, err error) {
 }
 
 func (c *catalog) list(ctx context.Context, q url.Values) (any, error) {
-	return c.filePage(ctx, q, "")
+	return c.queryPage(ctx, q, "", q.Get("live") == "1")
 }
 
 // scope is trusted, slash-terminated and never comes from a query parameter.
 // Resolve filters below it before pagination and return only relative names.
 func (c *catalog) filePage(ctx context.Context, q url.Values, scope string) ([]file, error) {
+	// Scoped MCP queries always return ordinary files, never companion paths or stamps.
+	return c.queryPage(ctx, q, scope, false)
+}
+
+type motionFile struct {
+	Path     string `json:"path"`
+	Size     int64  `json:"bytes"`
+	Modified int64  `json:"modified_ms"`
+}
+
+// A dirty parent directory invalidates the association immediately, even
+// before the watcher's settle period expires. Recheck both versions.
+const pagePairs = `WITH moved AS MATERIALIZED (SELECT path FROM dirty WHERE tree=1),
+ pairs AS MATERIALIZED (
+ SELECT p.path AS photo,v.path AS video,v.size AS bytes,v.modified AS mtime,
+ p.size AS still_bytes,p.modified AS still_mtime FROM live_pairs l
+ JOIN files p ON p.path=l.photo AND p.stamp=l.photo_stamp AND p.kind='photo'
+ JOIN files v ON v.path=l.video AND v.stamp=l.video_stamp AND v.kind='video'
+ WHERE NOT EXISTS(SELECT 1 FROM dirty WHERE path IN (p.path,v.path))
+ AND NOT EXISTS(SELECT 1 FROM moved WHERE instr(p.path,path||'/')=1 OR instr(v.path,path||'/')=1)
+ ) `
+
+func (c *catalog) queryPage(ctx context.Context, q url.Values, scope string, live bool) ([]file, error) {
 	limit, offset, e := page(q)
 	if e != nil {
 		return nil, e
@@ -162,7 +185,32 @@ func (c *catalog) filePage(ctx context.Context, q url.Values, scope string) ([]f
 		}
 	}
 	args = append(args, limit, offset)
-	rows, e := c.db.QueryContext(ctx, "SELECT path,kind,size,created,modified FROM files WHERE "+condition+" ORDER BY "+order+" "+dir+",path LIMIT ? OFFSET ?", args...)
+	fields := "path,kind,size,created,modified"
+	// A backend with its own access rules or explicit upload links needs
+	// both directions to decide which clips it can safely collapse.
+	unfiltered := (q.Get("kind") == "" || q.Get("kind") == "all") &&
+		strings.TrimSpace(q.Get("q")) == "" && q.Get("from") == "" && q.Get("until") == ""
+	companions := live && unfiltered && q.Get("companions") == "1"
+	// Collapse before pagination, but enrich only the page. Joining every
+	// skipped file to the entire pair set makes deep scrolling expensive.
+	if live {
+		fields += ",stamp"
+		if unfiltered && !companions {
+			condition += " AND path NOT IN (SELECT video FROM pairs)"
+		}
+	}
+	sorting := " ORDER BY " + order + " " + dir + ",path"
+	query := "SELECT " + fields + " FROM files WHERE " + condition + sorting + " LIMIT ? OFFSET ?"
+	if live {
+		fields += ",coalesce(m.video,''),coalesce(m.bytes,0),coalesce(m.mtime,0)"
+		join := " LEFT JOIN pairs m ON m.photo=f.path"
+		if companions {
+			fields += ",coalesce(s.photo,''),coalesce(s.still_bytes,0),coalesce(s.still_mtime,0)"
+			join += " LEFT JOIN pairs s ON s.video=f.path"
+		}
+		query = pagePairs + "SELECT " + fields + " FROM (" + query + ") f" + join + sorting
+	}
+	rows, e := c.db.QueryContext(ctx, query, args...)
 	if e != nil {
 		return nil, e
 	}
@@ -170,9 +218,27 @@ func (c *catalog) filePage(ctx context.Context, q url.Values, scope string) ([]f
 	result := []file{}
 	for rows.Next() {
 		var v file
-		if e := rows.Scan(&v.Path, &v.Kind, &v.Size, &v.Created, &v.Modified); e != nil {
+		var motion, still motionFile
+		columns := []any{&v.Path, &v.Kind, &v.Size, &v.Created, &v.Modified}
+		if live {
+			columns = append(columns, &v.stamp, &motion.Path, &motion.Size, &motion.Modified)
+		}
+		if companions {
+			columns = append(columns, &still.Path, &still.Size, &still.Modified)
+		}
+		if e := rows.Scan(columns...); e != nil {
 			return nil, e
 		}
+		if still.Path != "" && path.Dir(v.Path) == path.Dir(still.Path) {
+			v.LiveStill = &still
+		}
+		if motion.Path != "" && path.Dir(v.Path) == path.Dir(motion.Path) {
+			v.LiveVideo = &motion
+		}
+		if live && (strings.HasPrefix(v.Path, "Immich/") || strings.HasPrefix(v.Path, "iPhone/")) {
+			v.LiveStamp = v.stamp
+		}
+		v.stamp = ""
 		v.Path = strings.TrimPrefix(v.Path, scope)
 		result = append(result, v)
 	}

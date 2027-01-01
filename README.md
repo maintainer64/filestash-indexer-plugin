@@ -14,6 +14,14 @@ Browse a local archive as a single timeline in [Filestash](https://github.com/mi
 
 All three run independently. The indexer works on its own. The gateway requires a running indexer and can run without Filestash. Its mobile API implements part of the Immich protocol. This is an independent community project.
 
+### Live Photos
+
+Update the indexer first, then use Filestash and Immich View from the same release. Keep the current state, cache and originals. The indexer recognizes one HEIC, HEIF or JPEG still and one MOV in the same folder with the same embedded Apple content ID. Renaming a file is fine. Missing IDs and ambiguous groups stay separate. An explicit Immich upload association takes priority. Both originals remain independently accessible on disk.
+
+In Filestash, press **LIVE** on a feed tile to play the motion clip on demand. Use **Videos** to find the separate MOV. Sync the Immich app to see the pair as one photo with motion playback. Viewing works with uploads disabled.
+
+The first upgrade queues existing MOV metadata in the background. Only folders with identified videos need still metadata. Results persist per file version, including misses. Each probe reads up to 512 KiB. The metrics `library_live_metadata_pending` and `library_live_photos` report work left and matches by metadata. The local file API opts in with `live=1`. A backend that checks permissions before hiding a video can request `live=1&companions=1` to receive both rows with `live_video` and `live_still` in the unfiltered feed. MCP and duplicate reports keep their original per-file semantics.
+
 ## 1. Download
 
 Choose a **filestash-indexer** ZIP and download [SHA256SUMS](https://github.com/maintainer64/filestash-indexer-plugin/releases/latest/download/SHA256SUMS) from the same release. The binaries are unsigned. Compare the hash before extracting into a new directory outside your library.
