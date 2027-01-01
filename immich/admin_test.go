@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestAdminControls(t *testing.T) {
@@ -95,8 +96,13 @@ func TestAdminControls(t *testing.T) {
 	}
 	data := phoneJPEG(t, 200)
 	a := p.upload("test.jpg", data, 201)
-	if !strings.HasPrefix(a.Path, "Immich/Семья/") || !strings.Contains(a.Path, "/2026/"+a.Created.Local().Format("01")+"/") {
-		t.Fatalf("unexpected monthly path %s", a.Path)
+	// Folder selection uses the phone timestamp. On Linux the catalog
+	// reports mtime, which can be in a different month after editing.
+	captured, err := time.Parse(time.RFC3339Nano, phoneCaptureTime)
+	catalogMust(t, err)
+	want := captured.Local().Format("/2006/01/2006-01-02_15-04-05.000_")
+	if !strings.HasPrefix(a.Path, "Immich/Семья/") || !strings.Contains(a.Path, want) {
+		t.Fatalf("unexpected monthly path %s, expected %s", a.Path, want)
 	}
 	saved.Folder = uploadDir
 	saved.Layout = "quarter"

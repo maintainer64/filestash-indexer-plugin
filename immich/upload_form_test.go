@@ -18,6 +18,7 @@ import (
 	"time"
 )
 
+const phoneCaptureTime = "2026-09-01T00:05:10.001234+02:00"
 const testLiveID = "12345678-1234-4321-abcd-0123456789ab"
 
 func formRequest(t *testing.T, name string, data []byte, extra ...string) *http.Request {
@@ -35,7 +36,7 @@ func formRequest(t *testing.T, name string, data []byte, extra ...string) *http.
 		_, err = dst.Write(data)
 		must(err)
 	}
-	must(m.WriteField("fileCreatedAt", "2026-09-01T00:05:10.001234+02:00"))
+	must(m.WriteField("fileCreatedAt", phoneCaptureTime))
 	must(m.WriteField("fileModifiedAt", "2026-09-05T10:30:48Z"))
 	if name != "" {
 		part()

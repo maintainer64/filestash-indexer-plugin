@@ -258,7 +258,7 @@ func TestMobileUploadQuarterBoundary(t *testing.T) {
 		r := formRequest(t, "IMG.JPG", phoneJPEG(t, byte(120*i)))
 		raw, err := io.ReadAll(r.Body)
 		catalogMust(t, err)
-		raw = bytes.Replace(raw, []byte("2026-09-01T00:05:10.001234+02:00"), []byte(created.UTC().Format(time.RFC3339Nano)), 1)
+		raw = bytes.Replace(raw, []byte(phoneCaptureTime), []byte(created.UTC().Format(time.RFC3339Nano)), 1)
 		r.ContentLength = int64(len(raw))
 		r.Body = io.NopCloser(bytes.NewReader(raw))
 		var dto struct{ ID string }
