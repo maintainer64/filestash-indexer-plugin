@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Подключить Finder · Filestash</title>
+<style nonce="__NONCE__">
+:root { color-scheme:light dark; --fg:#1b2636; --sub:#495971; --tint:#ebf3ff; --ink:#1456b0; --btn:#175dc2 }
+@media (prefers-color-scheme:dark) {
+ :root { --fg:#f3f7ff; --sub:#c3cfdf; --tint:#162b45; --ink:#a9ccff; --btn:#205fc0 }
+}
+body { margin:0; display:grid; min-height:100vh; place-items:center; font:15px/1.45 -apple-system,BlinkMacSystemFont,sans-serif; color:var(--fg) }
+main { box-sizing:border-box; width:min(100vw,440px); padding:20px 24px; text-align:center }
+h1 { font-size:25px; letter-spacing:-.6px; margin:6px 0 14px }
+header { display:flex; align-items:center; justify-content:center; gap:7px; font-weight:600; color:var(--ink) }
+p { margin:10px 0; color:var(--sub) }
+strong,output { display:block; user-select:all; -webkit-user-select:all }
+strong { color:var(--ink); margin:4px auto; font-size:20px }
+output { font:600 32px/1.2 ui-monospace,Menlo,monospace; font-variant-numeric:slashed-zero; letter-spacing:3px; border-radius:12px; background:var(--tint); color:var(--ink); padding:14px 0 14px 3px; margin:14px 0 }
+button { background:var(--btn); color:white; border:0; font:600 15px -apple-system,sans-serif; padding:11px 21px; border-radius:9px; cursor:pointer }
+button:disabled { opacity:.55; cursor:default }
+footer { font-size:13px; color:var(--sub); margin-top:14px }
+#status { font-size:14px; margin-top:15px; min-height:21px; font-variant-numeric:tabular-nums }
+</style>
+<main>
+<header><svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M2 6a2 2 0 0 1 2-2h5l2 2h9a2 2 0 0 1 2 2v1H2zM2 10h20v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z"/></svg>Filestash</header>
+<h1>Подключить Finder</h1>
+<p>Откройте новую вкладку в Safari или Chrome
+<strong>__HOST__/mac</strong></p>
+<p>Войдите в Authelia ключом безопасности. Затем введите код из этого окна.</p>
+<output id="code" aria-label="Одноразовый код">…</output>
+<button id="action" type="button" disabled>Скопировать код</button>
+<p id="status" role="status">Запрашиваем код…</p>
+<footer>Оставьте окно открытым до подключения.<br>Никому не передавайте код.</footer>
+</main>
+<script nonce="__NONCE__">
+const code = document.getElementById('code');
+const action = document.getElementById('action');
+const statusText = document.getElementById('status');
+let timer, tick, deadline, active;
+function stop(message) {
+    active?.abort();
+    clearTimeout(timer);
+    clearInterval(tick);
+    code.textContent = '—';
+    statusText.textContent = message;
+    action.textContent = 'Получить новый код';
+    action.disabled = false;
+    action.onclick = begin;
+}
+async function request(op) {
+    const res = await fetch('/api/session/device/' + op, {
+        signal:active.signal, method:'POST', headers:{'X-Filestash-Device':'1'},
+        cache:'no-store', credentials:'same-origin', redirect:'error'
+    });
+    if (res.status === 204 && op === 'poll') {
+        clearInterval(tick);
+        action.disabled = true;
+        statusText.textContent = 'Подключаем Finder…';
+        location.replace('__DESTINATION__');
+        return;
+    }
+    if (res.status === 410) return stop('Код истёк. Запросите новый.');
+    if (res.status === 403) return stop('Вход не подтверждён.');
+    if (res.status === 429) return stop('Подождите несколько секунд и повторите.');
+    if (res.status !== (op === 'start' ? 200 : 202)) throw new Error();
+    const data = await res.json();
+    if (op === 'start') {
+        code.textContent = data.code;
+        deadline = Date.now() + data.expires * 1000;
+        action.disabled = false;
+        action.onclick = async () => {
+            try {
+                await navigator.clipboard.writeText(data.code);
+                action.textContent = 'Код скопирован';
+            } catch {
+                const selection = window.getSelection();
+                selection.selectAllChildren(code);
+                action.textContent = 'Нажмите ⌘C';
+            }
+        };
+        countdown();
+        tick = setInterval(countdown, 1000);
+    }
+    timer = setTimeout(() => request('poll').catch(unavailable), data.wait * 1000);
+}
+function countdown() {
+    const left = Math.ceil((deadline - Date.now())/1000);
+    if (left <= 0) return stop('Код истёк. Запросите новый.');
+    statusText.textContent = 'Ждём подтверждения · ' + Math.floor(left/60) + ':' + String(left%60).padStart(2,'0');
+}
+function unavailable(error) { if (error.name !== 'AbortError') stop('Нет связи с сервером. Проверьте домашнюю сеть.'); }
+function begin() {
+    active = new AbortController();
+    code.textContent = '…';
+    action.disabled = true;
+    action.textContent = 'Скопировать код';
+    statusText.textContent = 'Запрашиваем код…';
+    request('start').catch(unavailable);
+}
+begin();
+</script>
+</html>

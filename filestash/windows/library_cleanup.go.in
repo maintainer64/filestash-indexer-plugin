@@ -1,0 +1,346 @@
+// Filestash library. AGPL-3.0.
+package files
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/json"
+	"io"
+	"maps"
+	"mime"
+	"net/http"
+	"os"
+	"slices"
+	"sync"
+	"time"
+
+	. "github.com/mickael-kerjean/filestash/server/pkg/core"
+	"github.com/mickael-kerjean/filestash/server/pkg/deployment"
+	. "github.com/mickael-kerjean/filestash/server/pkg/kernel"
+	"github.com/mickael-kerjean/filestash/server/pkg/permissions"
+	"github.com/mickael-kerjean/filestash/server/pkg/token"
+)
+
+// Tickets bind just the visible members of one group to their versions at
+// display time. Neither a path nor a catalogue hash authorizes a deletion.
+type cleanupOwner [32]byte
+type cleanupFile struct{ path, stamp string }
+type cleanupGroup struct {
+	owner   cleanupOwner
+	size    int64
+	members []cleanupFile
+}
+type cleanupKey struct {
+	owner cleanupOwner
+	first string
+}
+type cleanupTickets struct {
+	sync.Mutex
+	entries map[string]cleanupGroup
+	byFirst map[cleanupKey]string
+	count   int
+}
+type offeredCopies struct {
+	libraryCopies
+	Ticket string `json:"ticket,omitempty"`
+}
+
+func cleanupSession(app *App, r *http.Request) (*os.Root, cleanupOwner) {
+	local, ok := app.Backend.(interface{ DuplicateRoot() *os.Root })
+	origin, site := r.Header.Get("Origin"), r.Header.Get("Sec-Fetch-Site")
+	if !ok || !librarySession(app) || !permissions.CanEdit(app) ||
+		app.Authorization == "" || app.Authorization != token.FromCookies(r.Cookies()) ||
+		!deployment.MatchesHost(r.Host) ||
+		len(r.Header.Values("Origin")) > 1 || len(r.Header.Values("X-Forwarded-Proto")) != 1 ||
+		r.Header.Get("X-Forwarded-Proto") != "https" ||
+		r.Header.Get("X-Requested-With") != "XmlHttpRequest" ||
+		(site != "" && site != "same-origin") ||
+		((origin != "" || r.Method == http.MethodPost) && origin != deployment.Origin()) {
+		return nil, cleanupOwner{}
+	}
+	return local.DuplicateRoot(), sha256.Sum256([]byte(app.Authorization))
+}
+
+func (s *duplicateSnapshot) offers(app *App, r *http.Request, groups []libraryCopies) []offeredCopies {
+	root, owner := cleanupSession(app, r)
+	out := make([]offeredCopies, len(groups))
+	for i, g := range groups {
+		out[i].libraryCopies = g
+		if root == nil || len(g.Paths) < 2 {
+			continue
+		}
+		offer := cleanupGroup{owner: owner, size: g.Bytes}
+		for _, p := range g.Paths {
+			if r.Context().Err() != nil {
+				return nil
+			}
+			stamp, err := duplicateStamp(root, p, g.Bytes)
+			if err != nil {
+				break
+			}
+			offer.members = append(offer.members, cleanupFile{p, stamp})
+		}
+		if len(offer.members) == len(g.Paths) {
+			out[i].Ticket = s.cleanup.issue(offer)
+		}
+	}
+	return out
+}
+
+func (t *cleanupTickets) issue(g cleanupGroup) string {
+	t.Lock()
+	defer t.Unlock()
+	// Virtual scrolling may request the same rows again. Keep one ticket
+	// for all unchanged members so marks from both views can be combined.
+	key := cleanupKey{g.owner, g.members[0].path}
+	if old, ok := t.byFirst[key]; ok {
+		prev := t.entries[old]
+		if prev.size == g.size && slices.Equal(prev.members, g.members) {
+			return old
+		}
+		t.count -= len(prev.members)
+		delete(t.entries, old)
+		delete(t.byFirst, key)
+	}
+	if t.count+len(g.members) > 100000 {
+		return ""
+	}
+	if t.entries == nil {
+		t.entries = make(map[string]cleanupGroup)
+		t.byFirst = make(map[cleanupKey]string)
+	}
+	ticket := rand.Text()
+	t.entries[ticket] = g
+	t.byFirst[key] = ticket
+	t.count += len(g.members)
+	return ticket
+}
+
+type cleanupSelection struct {
+	Ticket string   `json:"ticket"`
+	Paths  []string `json:"paths"`
+}
+type cleanupRequest struct {
+	Action   string             `json:"action"`
+	ID       string             `json:"id"`
+	Confirm  bool               `json:"confirm"`
+	Snapshot string             `json:"snapshot"`
+	Groups   []cleanupSelection `json:"groups"`
+}
+type cleanupPair struct {
+	target, keep cleanupFile
+	size         int64
+}
+
+// Reject the whole selection before touching any files. In particular two
+// tickets from different tabs must never let a keeper become another target.
+func (t *cleanupTickets) take(owner cleanupOwner, choices []cleanupSelection) []cleanupPair {
+	t.Lock()
+	defer t.Unlock()
+	used := make(map[string]bool)
+	var plan []cleanupPair
+	for _, choice := range choices {
+		g, ok := t.entries[choice.Ticket]
+		if !ok || g.owner != owner || len(choice.Paths) == 0 || len(choice.Paths) >= len(g.members) || len(plan)+len(choice.Paths) > 5000 {
+			return nil
+		}
+		selected := make(map[string]bool)
+		for _, p := range choice.Paths {
+			if selected[p] {
+				return nil
+			}
+			selected[p] = true
+		}
+		var keeper cleanupFile
+		start := len(plan)
+		for _, f := range g.members {
+			if used[f.path] {
+				return nil
+			}
+			used[f.path] = true
+			if selected[f.path] {
+				plan = append(plan, cleanupPair{target: f, size: g.size})
+				delete(selected, f.path)
+			} else if keeper.path == "" {
+				keeper = f
+			}
+		}
+		if len(selected) > 0 || keeper.path == "" {
+			return nil
+		}
+		for i := start; i < len(plan); i++ {
+			plan[i].keep = keeper
+		}
+	}
+	for _, choice := range choices {
+		group := t.entries[choice.Ticket]
+		t.count -= len(group.members)
+		delete(t.byFirst, cleanupKey{owner, group.members[0].path})
+		delete(t.entries, choice.Ticket)
+	}
+	return plan
+}
+
+type cleanupStatus struct {
+	ID           string   `json:"id"`
+	State        string   `json:"state"`
+	Total        int      `json:"total"`
+	Deleted      int      `json:"deleted"`
+	Skipped      int      `json:"skipped"`
+	Bytes        int64    `json:"bytes"`
+	SkippedPaths []string `json:"skipped_paths,omitempty"`
+}
+
+// One in-memory worker per storage root. Never persist destructive work or
+// resume it after a service restart. Only its originating session sees paths.
+type cleanupQueue struct {
+	sync.Mutex
+	owner  cleanupOwner
+	status cleanupStatus
+	cancel context.CancelFunc
+	remove func(context.Context, *os.Root, string, string, string, string, int64) error
+}
+
+var libraryQueue = cleanupQueue{remove: removeDuplicate}
+
+func FileLibraryCleanup(app *App, w http.ResponseWriter, r *http.Request) {
+	libraryQueue.serve(app, w, r)
+}
+
+func (q *cleanupQueue) serve(app *App, w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("Content-Type", "application/json")
+	root, owner := cleanupSession(app, r)
+	if root == nil || r.URL.RawQuery != "" {
+		w.WriteHeader(403)
+		return
+	}
+	var req cleanupRequest
+	var snap *duplicateSnapshot
+	switch r.Method {
+	case http.MethodGet:
+	case http.MethodPost:
+		typ, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if err != nil || typ != "application/json" {
+			w.WriteHeader(415)
+			return
+		}
+		d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20))
+		d.DisallowUnknownFields()
+		if d.Decode(&req) != nil || d.Decode(new(any)) != io.EOF {
+			w.WriteHeader(400)
+			return
+		}
+		switch req.Action {
+		case "start":
+			if !req.Confirm || req.Snapshot == "" || req.ID != "" || len(req.Groups) == 0 || len(req.Groups) > 5000 {
+				w.WriteHeader(400)
+				return
+			}
+			snap, err = getSnapshot(r.Context(), req.Snapshot)
+			if err != nil || r.Context().Err() != nil {
+				w.WriteHeader(409)
+				return
+			}
+		case "cancel":
+			if req.ID == "" || req.Confirm || req.Snapshot != "" || len(req.Groups) != 0 {
+				w.WriteHeader(400)
+				return
+			}
+		default:
+			w.WriteHeader(400)
+			return
+		}
+	default:
+		w.WriteHeader(405)
+		return
+	}
+	status, ok := q.update(app, root, owner, snap, req)
+	if !ok {
+		w.WriteHeader(409)
+		return
+	}
+	_ = json.NewEncoder(w).Encode(status)
+}
+
+func (q *cleanupQueue) update(app *App, root *os.Root, owner cleanupOwner, snap *duplicateSnapshot, req cleanupRequest) (cleanupStatus, bool) {
+	q.Lock()
+	defer q.Unlock()
+	switch req.Action {
+	case "start":
+		if q.cancel != nil {
+			return cleanupStatus{}, false
+		}
+		plan := snap.cleanup.take(owner, req.Groups)
+		if len(plan) == 0 {
+			return cleanupStatus{}, false
+		}
+		job, cancel := context.WithCancel(context.Background())
+		q.cancel = cancel
+		q.owner = owner
+		q.status = cleanupStatus{ID: rand.Text(), State: "running", Total: len(plan)}
+		worker := &App{Backend: app.Backend, Session: maps.Clone(app.Session), Context: job}
+		go q.run(worker, root, plan)
+	case "cancel":
+		if q.owner != owner || q.status.ID != req.ID || q.cancel == nil {
+			return cleanupStatus{}, false
+		}
+		q.status.State = "canceling"
+		q.cancel()
+	}
+	if q.owner != owner {
+		return cleanupStatus{State: "idle"}, true
+	}
+	status := q.status
+	status.SkippedPaths = slices.Clone(status.SkippedPaths)
+	return status, true
+}
+
+func canRemoveCopy(app *App, item cleanupPair) bool {
+	if !librarySession(app) || !permissions.CanEdit(app) ||
+		!libraryVisible(app, item.target.path, item.size, 0) || !libraryVisible(app, item.keep.path, item.size, 0) {
+		return false
+	}
+	for _, auth := range Hooks.Get.AuthorisationMiddleware() {
+		if auth.Rm(app, "/"+item.target.path) != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func (q *cleanupQueue) run(app *App, root *os.Root, plan []cleanupPair) {
+	ctx := app.Context
+	for i, p := range plan {
+		if i > 0 {
+			select {
+			case <-ctx.Done():
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		deleted := canRemoveCopy(app, p) && q.remove(ctx, root, p.target.path, p.keep.path, p.target.stamp, p.keep.stamp, p.size) == nil
+		q.Lock()
+		if deleted {
+			q.status.Deleted++
+			q.status.Bytes += p.size
+		} else if ctx.Err() == nil {
+			q.status.Skipped++
+			if len(q.status.SkippedPaths) < 50 {
+				q.status.SkippedPaths = append(q.status.SkippedPaths, p.target.path)
+			}
+		}
+		q.Unlock()
+	}
+	q.Lock()
+	defer q.Unlock()
+	q.status.State = "done"
+	if ctx.Err() != nil && q.status.Deleted+q.status.Skipped < q.status.Total {
+		q.status.State = "canceled"
+	}
+	q.cancel()
+	q.cancel = nil
+}

@@ -1,0 +1,246 @@
+// Filestash Windows adaptation. OAuth 2.0 Device Authorization Grant (RFC 8628).
+// The external browser only talks to Authelia. Its cookies never reach FDrive.
+package session
+
+import (
+	"context"
+	"crypto/rand"
+	_ "embed"
+	"encoding/json"
+	"html"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gorilla/mux"
+	"github.com/mickael-kerjean/filestash/server/pkg/config"
+	"github.com/mickael-kerjean/filestash/server/pkg/core"
+	"github.com/mickael-kerjean/filestash/server/pkg/deployment"
+	"github.com/mickael-kerjean/filestash/server/pkg/journal"
+	"github.com/mickael-kerjean/filestash/server/pkg/kernel"
+	"golang.org/x/time/rate"
+)
+
+func verificationURL() string { return deployment.Issuer() + "/consent/openid/device-authorization" }
+
+const (
+	deviceCookie = "__Host-FilestashDevice"
+	deviceGrant  = "urn:ietf:params:oauth:grant-type:device_code"
+)
+
+//go:embed device.html
+var devicePage string
+
+// The original macOS client opens bare /login in WKWebView and watches
+// /files. Newer versions explicitly request /api/session/token.
+// User-Agent selects the UI only. Both paths require the same device grant.
+func DeviceWindow(r *http.Request, _ *mux.RouteMatch) bool {
+	if r.URL.RawQuery != "" {
+		return r.URL.Query().Get("next") == "/api/session/token"
+	}
+	ua := r.UserAgent()
+	return strings.Contains(ua, "Macintosh;") && strings.Contains(ua, "AppleWebKit/") &&
+		!strings.Contains(ua, "Safari/") && !strings.Contains(ua, "Chrome/") && !strings.Contains(ua, "Firefox/")
+}
+
+func DevicePage(w http.ResponseWriter, r *http.Request) {
+	nonce := rand.Text()
+	h := w.Header()
+	h.Set("Content-Type", "text/html; charset=utf-8")
+	h.Set("Cache-Control", "no-store")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'nonce-"+nonce+"'; script-src 'nonce-"+nonce+"'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+	h.Set("Vary", "User-Agent")
+	destination := "/files/"
+	if r.URL.Query().Get("next") == "/api/session/token" {
+		destination = "/api/session/token"
+	}
+	io.WriteString(w, strings.NewReplacer("__NONCE__", nonce, "__HOST__", html.EscapeString(deployment.Host()), "__DESTINATION__", destination).Replace(devicePage))
+}
+
+func DeviceVerification(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	http.Redirect(w, r, verificationURL(), http.StatusFound)
+}
+
+// Never follow a redirect with a client credential or a bearer token.
+var deviceHTTP = &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+func provider(ctx context.Context, path string, form url.Values, bearer string, result any) int {
+	var req *http.Request
+	var err error
+	if form != nil {
+		var params map[string]string
+		if config.Config.Get("middleware.identity_provider.type").String() != "openid" ||
+			json.Unmarshal([]byte(config.Config.Get("middleware.identity_provider.params").String()), &params) != nil ||
+			params["Client_ID"] != deployment.ClientID() || params["Client_Secret"] == "" || params["OpenID_Config_URL"] != deployment.DiscoveryURL() {
+			return 0
+		}
+		req, err = http.NewRequestWithContext(ctx, "POST", deployment.Issuer()+"/api/oidc/"+path, strings.NewReader(form.Encode()))
+		if err != nil {
+			return 0
+		}
+		req.SetBasicAuth(params["Client_ID"], params["Client_Secret"])
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	} else {
+		req, err = http.NewRequestWithContext(ctx, "GET", deployment.Issuer()+"/api/oidc/userinfo", nil)
+		if err != nil {
+			return 0
+		}
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	req.Header.Set("Accept", "application/json")
+	res, err := deviceHTTP.Do(req)
+	if err != nil {
+		return 0
+	}
+	defer res.Body.Close()
+	if json.NewDecoder(io.LimitReader(res.Body, 65536)).Decode(result) != nil {
+		return 0
+	}
+	return res.StatusCode
+}
+
+type deviceLogin struct {
+	mu            sync.Mutex
+	code          string
+	expires, next time.Time
+	interval      time.Duration
+}
+
+// Small, single-server LAN deployment. Expire abandoned attempts even if the
+// login window is closed. Only the opaque handle leaves the process.
+var devices sync.Map
+var starts = rate.NewLimiter(rate.Every(3*time.Second), 6)
+
+func deviceRequest(w http.ResponseWriter, r *http.Request) bool {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != "POST" || !deployment.MatchesHost(r.Host) || r.URL.RawQuery != "" ||
+		len(r.Header.Values("Origin")) != 1 || r.Header.Get("Origin") != deployment.Origin() || r.Header.Get("X-Filestash-Device") != "1" {
+		w.WriteHeader(http.StatusForbidden)
+		return false
+	}
+	return true
+}
+
+func setHandle(w http.ResponseWriter, value string, age int) {
+	http.SetCookie(w, &http.Cookie{Name: deviceCookie, Value: value, Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: age})
+}
+
+func DeviceStart(_ *core.App, w http.ResponseWriter, r *http.Request) {
+	if !deviceRequest(w, r) {
+		return
+	}
+	if !starts.Allow() {
+		w.WriteHeader(http.StatusTooManyRequests)
+		return
+	}
+	var d struct {
+		DeviceCode string `json:"device_code"`
+		UserCode   string `json:"user_code"`
+		URI        string `json:"verification_uri"`
+		Seconds    int    `json:"expires_in"`
+		Interval   int
+	}
+	form := url.Values{"client_id": {deployment.ClientID()}, "scope": {"openid profile email"}}
+	status := provider(r.Context(), "device-authorization", form, "", &d)
+	if status != 200 || d.URI != verificationURL() || d.DeviceCode == "" || d.UserCode == "" || d.Seconds < 1 || d.Interval > 600 {
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	if old, err := r.Cookie(deviceCookie); err == nil {
+		devices.Delete(old.Value)
+	}
+	id := rand.Text()
+	age := min(600, d.Seconds)
+	ttl := time.Duration(age) * time.Second
+	interval := time.Duration(max(5, d.Interval)) * time.Second
+	now := time.Now()
+	devices.Store(id, &deviceLogin{code: d.DeviceCode, expires: now.Add(ttl), next: now.Add(interval), interval: interval})
+	time.AfterFunc(ttl, func() { devices.Delete(id) })
+	setHandle(w, id, age)
+	json.NewEncoder(w).Encode(map[string]any{"code": d.UserCode, "expires": age, "wait": int(interval.Seconds())})
+}
+
+func devicePending(w http.ResponseWriter, wait time.Duration) {
+	w.WriteHeader(http.StatusAccepted)
+	json.NewEncoder(w).Encode(map[string]int{"wait": max(1, int((wait+time.Second-1)/time.Second))})
+}
+
+func DevicePoll(app *core.App, w http.ResponseWriter, r *http.Request) {
+	if !deviceRequest(w, r) {
+		return
+	}
+	cookie, err := r.Cookie(deviceCookie)
+	if err != nil {
+		w.WriteHeader(http.StatusGone)
+		return
+	}
+	v, ok := devices.Load(cookie.Value)
+	if !ok {
+		w.WriteHeader(http.StatusGone)
+		return
+	}
+	d := v.(*deviceLogin)
+	if !d.mu.TryLock() {
+		devicePending(w, 5*time.Second)
+		return
+	}
+	defer d.mu.Unlock()
+	if !time.Now().Before(d.expires) || d.code == "" {
+		w.WriteHeader(http.StatusGone)
+		return
+	}
+	if wait := time.Until(d.next); wait > 0 {
+		devicePending(w, wait)
+		return
+	}
+	form := url.Values{"grant_type": {deviceGrant}, "device_code": {d.code}}
+	var t struct {
+		Access string `json:"access_token"`
+		Type   string `json:"token_type"`
+		Error  string
+	}
+	status := provider(r.Context(), "token", form, "", &t)
+	if status == 400 && (t.Error == "authorization_pending" || t.Error == "slow_down") {
+		if t.Error == "slow_down" {
+			d.interval += 5 * time.Second
+		}
+		d.next = time.Now().Add(d.interval)
+		devicePending(w, d.interval)
+		return
+	}
+	d.code = ""
+	setHandle(w, "", -1)
+	if !devices.CompareAndDelete(cookie.Value, d) || !time.Now().Before(d.expires) || t.Error == "expired_token" {
+		w.WriteHeader(http.StatusGone)
+		return
+	}
+	if t.Error == "access_denied" {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	if status != 200 || t.Error != "" || t.Access == "" || !strings.EqualFold(t.Type, "Bearer") {
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	// Only the pinned provider can supply the user. Never accept an identity,
+	// device code, redirect URL or access token from the browser.
+	var user struct {
+		Sub  string
+		Name string `json:"preferred_username"`
+	}
+	if provider(r.Context(), "", nil, t.Access, &user) != 200 || user.Sub == "" || strings.TrimSpace(user.Name) == "" {
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	op := journal.PublishSession(app, r, "middleware")
+	defer op.Close(w)
+	claims := map[string]string{"preferred_username": user.Name, "sub": user.Sub}
+	finishAuth(app, w, r, "Files", kernel.TmplParams(claims), claims, "")
+}

@@ -1,0 +1,229 @@
+// Video previews operate only on the file handle opened by the authorized local backend.
+package plg_preview
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"time"
+
+	"github.com/mickael-kerjean/filestash/server/common"
+)
+
+// Injected by the release build. Never resolve a helper through PATH or a user directory.
+var ffmpegSHA string
+
+type videos struct {
+	binary  string
+	posters chan struct{}
+	clips   chan struct{}
+	cache   []snapshot
+	bytes   int
+}
+type snapshot struct {
+	version string
+	stat    os.FileInfo
+	data    []byte
+}
+
+func RegisterVideo() error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	bin := filepath.Join(filepath.Dir(exe), "ffmpeg.exe")
+	file, err := os.Open(bin)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, file); err != nil {
+		return err
+	}
+	if fmt.Sprintf("%x", h.Sum(nil)) != ffmpegSHA {
+		return errors.New("unexpected FFmpeg checksum")
+	}
+	v := &videos{binary: bin, posters: make(chan struct{}, 1), clips: make(chan struct{}, 1)}
+	for _, mime := range []string{"video/mp4", "video/quicktime", "video/x-m4v"} {
+		common.Hooks.Register.Thumbnailer(mime, v)
+	}
+	common.Hooks.Register.ProcessFileContentBeforeSend(v.clip)
+	startStore(v)
+	return nil
+}
+
+func (v *videos) Generate(r io.ReadCloser, _ *common.App, w *http.ResponseWriter, req *http.Request) (io.ReadCloser, error) {
+	return v.serve(r, w, req, false)
+}
+
+func (v *videos) clip(r io.ReadCloser, _ *common.App, w *http.ResponseWriter, req *http.Request) (io.ReadCloser, bool, error) {
+	q := req.URL.Query()
+	if q.Get("preview") == "clip" && q.Get("thumbnail") != "true" {
+		switch common.GetMimeType(q.Get("path")) {
+		case "video/mp4", "video/quicktime", "video/x-m4v":
+			out, err := v.serve(r, w, req, true)
+			return out, true, err
+		}
+	}
+	return r, false, nil
+}
+
+func (v *videos) serve(r io.ReadCloser, w *http.ResponseWriter, req *http.Request, clip bool) (out io.ReadCloser, err error) {
+	defer r.Close()
+	file, ok := r.(*os.File)
+	if !ok {
+		return nil, common.ErrNotValid
+	}
+	m := &posters
+	slot, mime := v.posters, "image/jpeg"
+	if clip {
+		m = &clips
+		slot, mime = v.clips, "video/mp4"
+	}
+	q := begin(m)
+	defer func() { q.finish(req, err) }()
+	source := common.GetMimeType(req.URL.Query().Get("path"))
+	var c *thumbStore
+	var name string
+	if !clip {
+		c, name = lookup(file, source)
+		if hit := cachedJPEG(c, name, m, w, req); hit != nil {
+			q.acquired()
+			return hit, nil
+		}
+	}
+	select {
+	case slot <- struct{}{}:
+		q.acquired()
+		defer func() { <-slot }()
+	case <-req.Context().Done():
+		return nil, req.Context().Err()
+	case <-time.After(45 * time.Second):
+		return nil, common.ErrCongestion
+	}
+	if name != "" {
+		name = identity(file, source)
+		if hit := cachedJPEG(c, name, m, w, req); hit != nil {
+			return hit, nil
+		}
+	}
+	stat, err := file.Stat()
+	if err != nil || !stat.Mode().IsRegular() {
+		return nil, common.ErrNotValid
+	}
+	h := (*w).Header()
+	h.Set("Cache-Control", "private, no-cache")
+	h.Set("Content-Type", mime)
+	if !clip {
+		// Only the poster worker accesses this bounded FIFO. File identity also
+		// invalidates a cached entry after an atomic replace with an identical mtime.
+		for _, item := range v.cache {
+			if item.version == name && item.stat.Size() == stat.Size() && item.stat.ModTime().Equal(stat.ModTime()) && os.SameFile(item.stat, stat) {
+				n := jpegHeader(w, req, item.data)
+				m.change(func(t *totals) { t.Hits++; t.Out += n })
+				return io.NopCloser(bytes.NewReader(item.data)), nil
+			}
+		}
+	}
+	if !clip {
+		m.change(func(t *totals) { t.Misses++ })
+	}
+	timeout := 12 * time.Second
+	if clip {
+		timeout = 45 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(req.Context(), timeout)
+	defer cancel()
+	var data []byte
+	if clip {
+		data, err = v.convert(ctx, file, true, false)
+	} else {
+		data, err = v.poster(ctx, file)
+	}
+	if err != nil || len(data) == 0 {
+		return nil, common.ErrNotValid
+	}
+	if !clip {
+		for len(v.cache) >= posterLimit || v.bytes+len(data) > posterCacheLimit {
+			m.change(func(t *totals) { t.Evicted++ })
+			v.bytes -= len(v.cache[0].data)
+			v.cache[0] = snapshot{}
+			v.cache = v.cache[1:]
+		}
+		if name != "" {
+			c.remember(file, source, name, data, false)
+		}
+		v.cache = append(v.cache, snapshot{name, stat, data})
+		v.bytes += len(data)
+		m.change(func(t *totals) { t.Bytes = int64(v.bytes); t.Items = int64(len(v.cache)) })
+	}
+	n := int64(len(data))
+	if !clip {
+		n = jpegHeader(w, req, data)
+	}
+	m.change(func(t *totals) { t.Out += n })
+	return io.NopCloser(bytes.NewReader(data)), nil
+}
+
+func (v *videos) poster(ctx context.Context, file *os.File) ([]byte, error) {
+	data, err := v.convert(ctx, file, false, true)
+	if ctx.Err() == nil && len(data) == 0 {
+		// Very short videos may end before the first half-second.
+		return v.convert(ctx, file, false, false)
+	}
+	return data, err
+}
+
+type limitedBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if len(p) > b.limit-b.buf.Len() {
+		return 0, errors.New("video preview too large")
+	}
+	return b.buf.Write(p)
+}
+
+func (v *videos) convert(ctx context.Context, file *os.File, clip, seek bool) ([]byte, error) {
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	// fd: is seekable for regular files, including when the MOV index is at EOF.
+	// No filenames, network protocols, external tracks, or session cookies.
+	args := []string{"-nostdin", "-v", "error", "-max_alloc", "134217728", "-filter_threads", "1",
+		"-threads", "2", "-max_pixels", "35389440", "-protocol_whitelist", "fd",
+		"-f", "mov", "-enable_drefs", "0", "-use_absolute_path", "0"}
+	if seek {
+		args = append(args, "-ss", "0.5")
+	}
+	args = append(args, "-fd", "0", "-i", "fd:", "-map", "0:V:0", "-map_metadata", "-1", "-map_chapters", "-1", "-an", "-sn", "-dn")
+	output := limitedBuffer{limit: 1 << 20}
+	if clip {
+		output.limit = 12 << 20
+		args = append(args, "-t", "12", "-vf", "fps=24,scale='min(960,iw)':'min(960,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
+			"-c:v", "libx264", "-pix_fmt", "yuv420p", "-threads", "2", "-preset", "veryfast", "-crf", "24", "-maxrate", "3M", "-bufsize", "4M", "-g", "48",
+			"-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-f", "mp4")
+	} else {
+		args = append(args, "-vf", "scale=400:400:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
+			"-frames:v", "1", "-c:v", "mjpeg", "-pix_fmt", "yuvj420p", "-q:v", "4", "-threads", "1", "-f", "image2pipe")
+	}
+	cmd := exec.CommandContext(ctx, v.binary, append(args, "pipe:1")...)
+	cmd.Stdin = file
+	cmd.Stdout = &output
+	cmd.Dir = filepath.Dir(v.binary)
+	cmd.Env = []string{"SystemRoot=" + os.Getenv("SystemRoot")}
+	if err := cmd.Run(); err != nil {
+		return nil, err
+	}
+	return output.buf.Bytes(), nil
+}

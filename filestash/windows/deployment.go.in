@@ -1,0 +1,103 @@
+// Runtime settings for the Windows build. They are never build inputs.
+package deployment
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+func Host() string               { return os.Getenv("FILESTASH_HOST") }
+func Origin() string             { return "https://" + Host() }
+func Issuer() string             { return os.Getenv("FILESTASH_OIDC_ISSUER") }
+func DiscoveryURL() string       { return Issuer() + "/.well-known/openid-configuration" }
+func ClientID() string           { return os.Getenv("FILESTASH_OIDC_CLIENT_ID") }
+func KeyFile(name string) string { return filepath.Join(os.Getenv("FILESTASH_KEYS"), name) }
+
+func MatchesHost(value string) bool {
+	host := Host()
+	return host != "" && (value == host || value == host+":443")
+}
+
+var label = regexp.MustCompile("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+
+func validHost(host string) bool {
+	if len(host) > 253 {
+		return false
+	}
+	for part := range strings.SplitSeq(host, ".") {
+		if !label.MatchString(part) {
+			return false
+		}
+	}
+	return true
+}
+
+func Validate() error {
+	if !validHost(Host()) {
+		return errors.New("FILESTASH_HOST must be a lowercase DNS name without a port")
+	}
+	if issuer, ok := strings.CutPrefix(Issuer(), "https://"); !ok || !validHost(issuer) {
+		return errors.New("FILESTASH_OIDC_ISSUER must be https:// followed by a lowercase DNS name")
+	}
+	if id := ClientID(); id == "" || strings.TrimSpace(id) != id || strings.ContainsAny(id, ":\r\n") {
+		return errors.New("invalid FILESTASH_OIDC_CLIENT_ID")
+	}
+	if os.Getenv("FILESTASH_BASE") != "" || (os.Getenv("CONFIG_ENCRYPT") != "" && os.Getenv("CONFIG_ENCRYPT") != "true") {
+		return errors.New("this profile requires mounting at / and encrypted Filestash settings")
+	}
+
+	// Compare directory identities because Windows aliases may present
+	// disjoint strings for the same directory. Never serve the private store.
+	var folders []string
+	for _, key := range []string{"FILESTASH_ROOT", "FILESTASH_PATH", "FILESTASH_KEYS", "FILESTASH_THUMBNAILS"} {
+		value := os.Getenv(key)
+		optional := key == "FILESTASH_THUMBNAILS"
+		if optional && value == "" {
+			continue
+		}
+		if !filepath.IsAbs(value) || filepath.Dir(filepath.Clean(value)) == filepath.Clean(value) {
+			return fmt.Errorf("%s must be an absolute directory below a volume root", key)
+		}
+		info, err := os.Lstat(value)
+		if optional && err != nil {
+			// A disconnected cache disk should leave previews in RAM.
+			return os.Unsetenv(key)
+		}
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%s must be an existing directory, not a link", key)
+		}
+		path, err := filepath.EvalSymlinks(value)
+		if err != nil {
+			return fmt.Errorf("cannot resolve %s", key)
+		}
+		for _, other := range folders {
+			if contains(path, other) || contains(other, path) {
+				return fmt.Errorf("%s overlaps another Filestash directory", key)
+			}
+		}
+		folders = append(folders, path)
+	}
+	return nil
+}
+
+func contains(parent, path string) bool {
+	base, err := os.Stat(parent)
+	if err != nil {
+		return true
+	}
+	for {
+		current, err := os.Stat(path)
+		if err != nil || os.SameFile(base, current) {
+			return true
+		}
+		next := filepath.Dir(path)
+		if next == path {
+			return false
+		}
+		path = next
+	}
+}

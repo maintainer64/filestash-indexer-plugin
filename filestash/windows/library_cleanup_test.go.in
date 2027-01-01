@@ -1,0 +1,198 @@
+// Filestash library. AGPL-3.0.
+package files
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	. "github.com/mickael-kerjean/filestash/server/pkg/core"
+)
+
+type cleanupSandbox struct {
+	librarySandbox
+	root *os.Root
+}
+
+func (b cleanupSandbox) DuplicateRoot() *os.Root { return b.root }
+
+func TestCleanupSelection(t *testing.T) {
+	var tickets cleanupTickets
+	owner := cleanupOwner{1}
+	g := cleanupGroup{owner, 32, []cleanupFile{{"x/file", "a"}, {"y/file", "b"}, {"z/file", "c"}}}
+	a := tickets.issue(g)
+	if a != tickets.issue(g) || tickets.count != 3 {
+		t.Fatal("unstable ticket")
+	}
+	b := tickets.issue(cleanupGroup{owner, 32, g.members[1:]})
+	valid := []cleanupSelection{{a, []string{"x/file", "z/file"}}}
+	for _, bad := range [][]cleanupSelection{
+		{{a, nil}}, {{a, []string{"file"}}}, {{a, []string{"../x/file"}}}, {{a, []string{"x/file", "x/file"}}},
+		{{a, []string{"x/file", "y/file", "z/file"}}}, {{a, []string{"x/file"}}, {b, []string{"y/file"}}},
+		{{a, []string{"x/file"}}, {"fake", []string{"y/file"}}},
+	} {
+		if tickets.take(owner, bad) != nil {
+			t.Fatal("invalid plan accepted")
+		}
+	}
+	if tickets.take(cleanupOwner{2}, valid) != nil {
+		t.Fatal("other session")
+	}
+	p := tickets.take(owner, valid)
+	if len(p) != 2 || p[0].target != g.members[0] || p[1].target != g.members[2] || p[0].keep != g.members[1] || p[1].keep != g.members[1] {
+		t.Fatal("wrong plan")
+	}
+	if tickets.take(owner, valid) != nil {
+		t.Fatal("ticket replay")
+	}
+}
+
+func TestCleanupAPI(t *testing.T) {
+	t.Setenv("FILESTASH_HOST", "files.example.org")
+	r := newCopyPair(t)
+	if err := r.WriteFile("third.jpg", []byte(testData), 0600); err != nil {
+		t.Fatal(err)
+	}
+	session := func(id string) *App {
+		return &App{Backend: cleanupSandbox{librarySandbox{dir: r.Name()}, r}, Authorization: id, Session: map[string]string{"type": "local", "path": "/"}}
+	}
+	prev, tokenFile := libraryHTTP, libraryTokenFile
+	snapshots.entries = nil
+	t.Cleanup(func() { libraryHTTP, libraryTokenFile = prev, tokenFile; snapshots.entries = nil })
+	libraryTokenFile = filepath.Join(t.TempDir(), "dummy")
+	if err := os.WriteFile(libraryTokenFile, []byte(strings.Repeat("x", 48)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	libraryHTTP = &http.Client{Transport: catalogTransport(func(req *http.Request) (*http.Response, error) {
+		var body []byte
+		switch req.URL.Path {
+		case "/v1/status":
+			body, _ = json.Marshal(libraryReport{Indexed: 4, Groups: 1})
+		case "/v1/duplicates":
+			body, _ = json.Marshal([]libraryCopies{{testSize, []string{testKeep, testTarget, "third.jpg"}}})
+		default:
+			t.Fatalf("unexpected request to indexer %q", req.URL.Path)
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
+	})}
+	var queue cleanupQueue
+	makeRequest := func(app *App, method, path, body string) *http.Request {
+		req := httptest.NewRequest(method, "https://files.example.org/api/files/library"+path, strings.NewReader(body))
+		req.AddCookie(&http.Cookie{Name: "auth", Value: app.Authorization})
+		req.Header.Set("X-Forwarded-Proto", "https")
+		req.Header.Set("X-Requested-With", "XmlHttpRequest")
+		req.Header.Set("Origin", "https://files.example.org")
+		req.Header.Set("Content-Type", "application/json")
+		return req
+	}
+	call := func(app *App, req *http.Request, code int) cleanupStatus {
+		t.Helper()
+		w := httptest.NewRecorder()
+		queue.serve(app, w, req)
+		if w.Code != code {
+			t.Fatalf("got %d want %d, %s", w.Code, code, w.Body)
+		}
+		var result cleanupStatus
+		if code == 200 && json.Unmarshal(w.Body.Bytes(), &result) != nil {
+			t.Fatal("bad status")
+		}
+		return result
+	}
+	post := func(app *App, op cleanupRequest, code int) cleanupStatus {
+		t.Helper()
+		b, _ := json.Marshal(op)
+		return call(app, makeRequest(app, "POST", "/cleanup", string(b)), code)
+	}
+	get := func(app *App) cleanupStatus { return call(app, makeRequest(app, "GET", "/cleanup", ""), 200) }
+	wait := func(app *App, state string) cleanupStatus {
+		t.Helper()
+		for range 250 {
+			if v := get(app); v.State == state {
+				return v
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timeout: %v", get(app))
+		return cleanupStatus{}
+	}
+	user, other := session("one"), session("two")
+	offer := func() cleanupRequest {
+		w := httptest.NewRecorder()
+		FileLibrary(user, w, makeRequest(user, "GET", "?mode=duplicates", ""))
+		var page struct {
+			Snapshot string
+			Items    []offeredCopies
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &page) != nil || len(page.Items) != 1 || page.Items[0].Ticket == "" || len(page.Items[0].Paths) != 3 {
+			t.Fatalf("bad offer %s", w.Body)
+		}
+		return cleanupRequest{Action: "start", Confirm: true, Snapshot: page.Snapshot, Groups: []cleanupSelection{{page.Items[0].Ticket, []string{testTarget, "third.jpg"}}}}
+	}
+	for _, h := range []string{"Cookie", "Origin", "X-Forwarded-Proto", "X-Requested-With"} {
+		req := makeRequest(user, "POST", "/cleanup", "{}")
+		req.Header.Del(h)
+		call(user, req, 403)
+	}
+	share := session("one")
+	share.Share.Id = "shared"
+	call(share, makeRequest(share, "GET", "/cleanup", ""), 403)
+	call(user, makeRequest(user, "POST", "/cleanup", `{"action":"start","extra":true}`), 400)
+	call(user, makeRequest(user, "POST", "/cleanup", `{}{}`), 400)
+	start := offer()
+	missing := start
+	missing.Confirm = false
+	post(user, missing, 400)
+	stale := start
+	stale.Snapshot += "expired"
+	post(user, stale, 409)
+	post(other, start, 409)
+	if get(user).State != "idle" {
+		t.Fatal("started without confirmation")
+	}
+	entered := make(chan struct{}, 2)
+	queue.remove = func(ctx context.Context, root *os.Root, target, keep, ts, ks string, n int64) error {
+		entered <- struct{}{}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	j := post(user, start, 200)
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("worker not started")
+	}
+	post(user, start, 409)
+	if get(other).State != "idle" {
+		t.Fatal("exposed private status")
+	}
+	stop := cleanupRequest{Action: "cancel", ID: j.ID}
+	post(other, stop, 409)
+	post(user, stop, 200)
+	if s := wait(user, "canceled"); s.Deleted+s.Skipped != 0 || len(entered) > 0 {
+		t.Fatal("worker failed to stop")
+	}
+	post(user, start, 409)
+
+	// Simulate one successful operation and one unavailable target.
+	queue.remove = func(ctx context.Context, root *os.Root, target, keep, ts, ks string, n int64) error {
+		if root != r || keep != testKeep || n != testSize || ts == "" || ks == "" {
+			return os.ErrInvalid
+		}
+		if target == testTarget {
+			return nil
+		}
+		return os.ErrPermission
+	}
+	post(user, offer(), 200)
+	s := wait(user, "done")
+	if s.Total != 2 || s.Deleted != 1 || s.Bytes != testSize || s.Skipped != 1 || len(s.SkippedPaths) != 1 || s.SkippedPaths[0] != "third.jpg" {
+		t.Fatalf("bad report %+v", s)
+	}
+}

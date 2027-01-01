@@ -1,0 +1,140 @@
+// Filestash library. AGPL-3.0.
+package files
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+const (
+	testTarget = "выбор/фото.jpg"
+	testKeep   = "оригиналы/фото.jpg"
+	testData   = "synthetic image"
+	testSize   = int64(len(testData))
+)
+
+func newCopyPair(t *testing.T) *os.Root {
+	t.Helper()
+	r, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { r.Close() })
+	for _, p := range []string{testTarget, testKeep} {
+		dir, _, _ := strings.Cut(p, "/")
+		if err := r.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.WriteFile(p, []byte(testData), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return r
+}
+
+func copyStamps(t *testing.T, r *os.Root) (string, string) {
+	t.Helper()
+	target, err := duplicateStamp(r, testTarget, testSize)
+	if err != nil {
+		t.Fatal("target stamp", err)
+	}
+	keep, err := duplicateStamp(r, testKeep, testSize)
+	if err != nil {
+		t.Fatal("keep stamp", err)
+	}
+	if target == "" || keep == "" || target == keep {
+		t.Fatal("missing or indistinguishable stamps")
+	}
+	return target, keep
+}
+
+func TestDuplicateStamp(t *testing.T) {
+	r := newCopyPair(t)
+	target, keep := copyStamps(t, r)
+	if a, b := copyStamps(t, r); a != target || b != keep {
+		t.Fatal("unstable stamps")
+	}
+	for _, name := range []string{"", ".", "..", "../other", "a/../b", "./a", "/absolute", "a//b", "a/", "a\\b", "C:/file", "file:ads", "x. /a", "name.", "a\x00b", "a\rb"} {
+		if validCopyPath(name) {
+			t.Errorf("unsafe name %q", name)
+		}
+	}
+	for _, name := range []string{"выбор", "absent", testTarget + ":secret", testTarget + "::$DATA"} {
+		if _, err := duplicateStamp(r, name, testSize); err == nil {
+			t.Errorf("accepted %q", name)
+		}
+	}
+	if _, err := duplicateStamp(r, testKeep, testSize+1); err == nil {
+		t.Fatal("accepted stale size")
+	}
+	if err := r.Link(testTarget, "alias"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := duplicateStamp(r, testTarget, testSize); err == nil {
+		t.Fatal("accepted hard link")
+	}
+}
+
+func TestDuplicateStampRejectsLinks(t *testing.T) {
+	r := newCopyPair(t)
+	if err := r.Symlink("выбор", "linked"); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink creation unavailable", err)
+		}
+		t.Fatal(err)
+	}
+	if err := r.Symlink(testTarget, "leaf"); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"leaf", "linked/фото.jpg"} {
+		if _, err := duplicateStamp(r, name, testSize); err == nil {
+			t.Errorf("accepted link %q", name)
+		}
+	}
+}
+
+func TestCompareCopies(t *testing.T) {
+	buf := bytes.Repeat([]byte{42}, (256<<10)+1)
+	size := int64(len(buf))
+	if err := compareCopies(t.Context(), bytes.NewReader(buf), bytes.NewReader(buf), size); err != nil {
+		t.Fatal(err)
+	}
+	mismatch := bytes.Clone(buf)
+	mismatch[len(buf)-1]++
+	for _, other := range [][]byte{buf[:len(buf)-1], append(bytes.Clone(buf), 0), mismatch} {
+		if err := compareCopies(t.Context(), bytes.NewReader(buf), bytes.NewReader(other), size); err == nil {
+			t.Fatal("accepted different bytes")
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := compareCopies(ctx, bytes.NewReader(buf), bytes.NewReader(buf), size); !errors.Is(err, context.Canceled) {
+		t.Fatal("cancellation ignored", err)
+	}
+}
+
+func TestRemoveDuplicate(t *testing.T) {
+	r := newCopyPair(t)
+	target, keep := copyStamps(t, r)
+	err := removeDuplicate(t.Context(), r, testTarget, testKeep, target, keep, testSize)
+	if runtime.GOOS == "windows" {
+		if err != nil {
+			t.Fatal("remove duplicate", err)
+		}
+		if _, err := r.Lstat(testTarget); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("selected file remains", err)
+		}
+	} else if err == nil {
+		t.Fatal("unsupported removal should fail closed")
+	} else if data, err := r.ReadFile(testTarget); err != nil || string(data) != testData {
+		t.Fatal("target changed", err)
+	}
+	if data, err := r.ReadFile(testKeep); err != nil || string(data) != testData {
+		t.Fatal("surviving file changed", err)
+	}
+}

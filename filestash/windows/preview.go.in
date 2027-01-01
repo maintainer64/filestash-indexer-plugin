@@ -1,0 +1,218 @@
+// Filestash preview hooks. The caller has already checked read permission and opened the file.
+package plg_preview
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"fmt"
+	"image"
+	_ "image/gif"
+	"image/jpeg"
+	"io"
+	"net/http"
+	"os"
+	"time"
+
+	"github.com/disintegration/imaging"
+	"github.com/gen2brain/h265/heic"
+	"github.com/mickael-kerjean/filestash/server/common"
+	"golang.org/x/image/draw"
+	_ "golang.org/x/image/webp"
+)
+
+const (
+	thumb     = 400
+	screen    = 3072
+	maxFile   = 64 << 20
+	maxPixels = 54_000_000
+	maxCache  = 64 << 20
+)
+
+type previewer struct{}
+type key struct {
+	hash [32]byte
+	size int
+	mime string
+}
+
+// Serialize decodes to bound peak memory on large albums. Nothing is written to the library.
+var slot = make(chan struct{}, 1)
+var cache = map[key][]byte{}
+var order []key
+var used int
+
+func init() {
+	for _, mime := range []string{"image/jpeg", "image/png", "image/gif", "image/webp", "image/heic", "image/tiff"} {
+		common.Hooks.Register.Thumbnailer(mime, previewer{})
+	}
+	common.Hooks.Register.ProcessFileContentBeforeSend(view)
+}
+
+func view(r io.ReadCloser, _ *common.App, w *http.ResponseWriter, req *http.Request) (io.ReadCloser, bool, error) {
+	q := req.URL.Query()
+	mime := common.GetMimeType(q.Get("path"))
+	if q.Get("thumbnail") == "true" || q.Get("size") == "" || (mime != "image/heic" && mime != "image/tiff") {
+		return r, false, nil
+	}
+	out, err := serve(r, w, req, screen, mime)
+	return out, true, err
+}
+
+func (previewer) Generate(r io.ReadCloser, _ *common.App, w *http.ResponseWriter, req *http.Request) (io.ReadCloser, error) {
+	return serve(r, w, req, thumb, common.GetMimeType(req.URL.Query().Get("path")))
+}
+
+func jpegHeader(w *http.ResponseWriter, req *http.Request, data []byte) int64 {
+	h := (*w).Header()
+	h.Set("Content-Type", "image/jpeg")
+	h.Set("Cache-Control", "private, no-cache")
+	if req.URL.Query().Get("thumbnail") == "true" {
+		tag := fmt.Sprintf(`"%x"`, sha256.Sum256(data))
+		h.Set("ETag", tag)
+		if req.Header.Get("If-None-Match") == tag {
+			return 0
+		}
+	}
+	return int64(len(data))
+}
+func cachedJPEG(c *thumbStore, name string, m *meter, w *http.ResponseWriter, req *http.Request) io.ReadCloser {
+	if name == "" {
+		return nil
+	}
+	data := c.get(name)
+	if data == nil {
+		return nil
+	}
+	n := jpegHeader(w, req, data)
+	m.change(func(t *totals) { t.Hits++; t.Out += n })
+	return io.NopCloser(bytes.NewReader(data))
+}
+
+func serve(r io.ReadCloser, w *http.ResponseWriter, req *http.Request, size int, mime string) (out io.ReadCloser, err error) {
+	defer r.Close()
+	m := &images
+	if size != thumb {
+		m = &screens
+	}
+	q := begin(m)
+	defer func() { q.finish(req, err) }()
+	f, _ := r.(*os.File)
+	var c *thumbStore
+	var name string
+	if size == thumb {
+		c, name = lookup(f, mime)
+		if hit := cachedJPEG(c, name, m, w, req); hit != nil {
+			q.acquired()
+			return hit, nil
+		}
+	}
+	select {
+	case slot <- struct{}{}:
+		q.acquired()
+		defer func() { <-slot }()
+	case <-req.Context().Done():
+		return nil, req.Context().Err()
+	case <-time.After(45 * time.Second):
+		return nil, common.ErrCongestion
+	}
+	if err := req.Context().Err(); err != nil {
+		return nil, err
+	}
+	// Another request or the warmer may have completed while this one waited.
+	if name != "" {
+		name = identity(f, mime)
+		if hit := cachedJPEG(c, name, m, w, req); hit != nil {
+			return hit, nil
+		}
+	}
+	data, err := io.ReadAll(io.LimitReader(r, maxFile+1))
+	if err != nil || len(data) > maxFile {
+		return nil, common.ErrNotValid
+	}
+	// Key by bytes, never by filename or client-supplied timestamps.
+	k := key{sha256.Sum256(data), size, mime}
+	result, ok := cache[k]
+	m.change(func(t *totals) {
+		t.In += int64(len(data))
+		if ok {
+			t.Hits++
+		} else {
+			t.Misses++
+		}
+	})
+	if !ok {
+		result, err = render(data, size, mime)
+		if err != nil {
+			return nil, common.ErrNotValid
+		}
+		for len(order) > 0 && (used+len(result) > maxCache || len(order) >= imageLimit) {
+			used -= len(cache[order[0]])
+			delete(cache, order[0])
+			images.change(func(t *totals) { t.Evicted++ })
+			order = order[1:]
+		}
+		if len(result) <= maxCache {
+			cache[k] = result
+			used += len(result)
+			order = append(order, k)
+		}
+	}
+	if name != "" {
+		c.remember(f, mime, name, result, false)
+	}
+	images.change(func(t *totals) { t.Bytes = int64(used); t.Items = int64(len(cache)) })
+	n := jpegHeader(w, req, result)
+	m.change(func(t *totals) { t.Out += n })
+	return io.NopCloser(bytes.NewReader(result)), nil
+}
+
+func valid(c image.Config) bool {
+	return c.Width > 0 && c.Height > 0 && c.Width <= 32768 && c.Height <= 32768 && c.Width <= maxPixels/c.Height
+}
+
+func render(data []byte, size int, mime string) ([]byte, error) {
+	r := bytes.NewReader(data)
+	cfg, format, err := image.DecodeConfig(r)
+	if err != nil || !valid(cfg) {
+		return nil, common.ErrNotValid
+	}
+	var src image.Image
+	r.Reset(data)
+	if mime == "image/heic" {
+		opt := heic.Options{AutoRotate: true, FrameSizeLimit: maxPixels, Threads: 3}
+		if size == thumb {
+			if t, e := heic.DecodeThumbnailConfig(r); e == nil && valid(t) && max(t.Width, t.Height) >= 240 {
+				r.Reset(data)
+				src, _ = heic.DecodeThumbnail(r, opt)
+			}
+		}
+		if src == nil {
+			r.Reset(data)
+			src, err = heic.Decode(r, opt)
+		}
+	} else {
+		if format != "jpeg" && format != "png" && format != "gif" && format != "webp" && format != "tiff" {
+			return nil, common.ErrNotValid
+		}
+		src, err = imaging.Decode(r, imaging.AutoOrientation(true))
+	}
+	if err != nil || src == nil {
+		return nil, common.ErrNotValid
+	}
+	b := src.Bounds()
+	width, height := b.Dx(), b.Dy()
+	if edge := max(width, height); edge > size {
+		width = max(1, width*size/edge)
+		height = max(1, height*size/edge)
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, width, height))
+	draw.Draw(dst, dst.Bounds(), image.White, image.Point{}, draw.Src)
+	draw.ApproxBiLinear.Scale(dst, dst.Bounds(), src, b, draw.Over, nil)
+	var buf bytes.Buffer
+	quality := 90
+	if size == thumb {
+		quality = 80
+	}
+	err = jpeg.Encode(&buf, dst, &jpeg.Options{Quality: quality})
+	return buf.Bytes(), err
+}

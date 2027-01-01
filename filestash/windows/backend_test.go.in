@@ -1,0 +1,37 @@
+package plg_backend_local
+
+import (
+	"io"
+	"os"
+	"strings"
+	"testing"
+)
+
+func TestLibrary(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	l := Local{root: root}
+	for _, p := range []string{"/", ".", "/../private", "/C:/Private", "/a\\b", "//example", "/./", "/test:ads"} {
+		if l.Rm(p) == nil || l.Touch(p) == nil || l.Mv("/photo", p) == nil {
+			t.Fatalf("accepted %q", p)
+		}
+	}
+	if l.Mkdir("/Фото/") != nil || l.Save("/Фото/A.txt", strings.NewReader("test")) != nil || l.Mv("/Фото/A.txt", "/Фото/B.txt") != nil {
+		t.Fatal("write failed")
+	}
+	f, err := l.Cat("/Фото/B.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := io.ReadAll(f)
+	f.Close()
+	if err != nil || string(b) != "test" || l.Rm("/Фото/") != nil {
+		t.Fatal("read or remove failed")
+	}
+	if err := root.Symlink(t.TempDir(), "link"); err == nil && l.Touch("/link/file") == nil {
+		t.Fatal("escaped root")
+	}
+}

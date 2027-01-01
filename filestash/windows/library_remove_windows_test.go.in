@@ -1,0 +1,99 @@
+// Filestash library. AGPL-3.0.
+package files
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"golang.org/x/sys/windows"
+)
+
+func TestRemoveDuplicateRefusesUnsafePair(t *testing.T) {
+	for _, scenario := range []string{"same", "case", "stale target", "stale keep", "different content", "wrong size", "other root", "hard link", "target writer", "keep writer", "stream", "canceled"} {
+		t.Run(scenario, func(t *testing.T) {
+			r := newCopyPair(t)
+			target, keep := copyStamps(t, r)
+			ctx := t.Context()
+			a, b, size := testTarget, testKeep, testSize
+			switch scenario {
+			case "same":
+				b = testTarget
+			case "case":
+				b = "выбор/фото.JPG"
+			case "stale target", "stale keep":
+				p := testTarget
+				if scenario == "stale keep" {
+					p = testKeep
+				}
+				if err := r.Rename(p, "previous"); err != nil {
+					t.Fatal(err)
+				}
+				if err := r.WriteFile(p, []byte(testData), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "different content":
+				if err := r.WriteFile(testTarget, []byte("X"+testData[1:]), 0600); err != nil {
+					t.Fatal(err)
+				}
+				target, keep = copyStamps(t, r)
+			case "wrong size":
+				size++
+			case "other root":
+				r = newCopyPair(t)
+			case "hard link":
+				if err := r.Link(testKeep, "alias"); err != nil {
+					t.Fatal(err)
+				}
+			case "target writer", "keep writer":
+				p := testTarget
+				if scenario == "keep writer" {
+					p = testKeep
+				}
+				f, err := r.OpenFile(p, os.O_WRONLY, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer f.Close()
+			case "stream":
+				if err := os.WriteFile(filepath.Join(r.Name(), testTarget)+":extra", []byte("unique"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := duplicateStamp(r, testTarget, testSize); err == nil {
+					t.Fatal("accepted file with extra stream")
+				}
+			case "canceled":
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
+			}
+			if err := removeDuplicate(ctx, r, a, b, target, keep, size); err == nil {
+				t.Fatal("unsafe removal")
+			}
+			for _, name := range []string{testTarget, testKeep} {
+				if _, err := r.Stat(name); err != nil {
+					t.Fatal("lost file", err)
+				}
+			}
+		})
+	}
+}
+
+func TestPinnedCopyPreventsChanges(t *testing.T) {
+	r := newCopyPair(t)
+	k, err := pinCopy(r, testKeep, windows.FILE_GENERIC_READ, windows.FILE_SHARE_READ)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k.close()
+	if f, err := r.OpenFile(testKeep, os.O_WRONLY, 0); err == nil {
+		f.Close()
+		t.Fatal("write allowed")
+	}
+	for _, p := range []string{testKeep, "оригиналы"} {
+		if err := r.Rename(p, "renamed"); err == nil {
+			t.Fatal("rename allowed")
+		}
+	}
+}

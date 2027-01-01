@@ -4,20 +4,27 @@
 
 Browse a local archive as a single timeline in [Filestash](https://github.com/mickael-kerjean/filestash). Pick a date range, search across folders, or find byte-identical copies with their full relative paths. Keep the SQLite catalog, access keys and thumbnail cache outside the originals.
 
-This independent community project has two parts.
+## Choose your services
 
-- **Indexer** — a standalone executable with a loopback HTTP API, duplicate detection, an optional MCP server and optional Prometheus metrics. No Filestash installation required.
-- **Filestash extension** — a source overlay with Feed, Duplicates, and two admin pages. The included build helper compiles a single-user, read-only Filestash viewer. The ZIP ships the indexer binary and plugin source. Adding the UI requires building Filestash once.
+| Service | What it does | Installation |
+| --- | --- | --- |
+| **Indexer** | Owns the SQLite catalog, duplicate detection and thumbnail queue. Optional scoped MCP access and Prometheus metrics. | Start here with the indexer ZIP. |
+| **Filestash** | Adds the feed and admin tools. Choose the [read-only local viewer](filestash/README.md), standard overlay or [writable Windows profile](filestash/windows/README.md) with OIDC, previews, duplicate cleanup and gateway settings. | Build one profile from source. |
+| **[Immich View](immich/README.md)** | Serves a shared timeline and optional uploads to the Immich iOS app over HTTPS. Reads the same catalog and thumbnail cache. | Start the separate gateway with its own OIDC client. Viewing only by default. |
+
+All three run independently. The indexer works on its own. The gateway requires a running indexer and can run without Filestash. Its mobile API implements part of the Immich protocol. This is an independent community project.
 
 ## 1. Download
 
-Choose a ZIP and download [SHA256SUMS](https://github.com/maintainer64/filestash-indexer-plugin/releases/latest/download/SHA256SUMS) from the same release. The binaries are unsigned. Compare the hash before extracting into a new directory outside your library.
+Choose a **filestash-indexer** ZIP and download [SHA256SUMS](https://github.com/maintainer64/filestash-indexer-plugin/releases/latest/download/SHA256SUMS) from the same release. The binaries are unsigned. Compare the hash before extracting into a new directory outside your library.
 
 | Platform | Intel / AMD 64-bit | ARM64 |
 | --- | --- | --- |
 | Windows | [x64](https://github.com/maintainer64/filestash-indexer-plugin/releases/latest/download/filestash-indexer-windows-amd64.zip) | [ARM64](https://github.com/maintainer64/filestash-indexer-plugin/releases/latest/download/filestash-indexer-windows-arm64.zip) |
 | Linux | [x64](https://github.com/maintainer64/filestash-indexer-plugin/releases/latest/download/filestash-indexer-linux-amd64.zip) | [ARM64](https://github.com/maintainer64/filestash-indexer-plugin/releases/latest/download/filestash-indexer-linux-arm64.zip) |
 | macOS | [Intel](https://github.com/maintainer64/filestash-indexer-plugin/releases/latest/download/filestash-indexer-darwin-amd64.zip) | [Apple silicon](https://github.com/maintainer64/filestash-indexer-plugin/releases/latest/download/filestash-indexer-darwin-arm64.zip) |
+
+For the optional phone gateway, download `immich-view-<system>-<arch>.zip` from [the same release](https://github.com/maintainer64/filestash-indexer-plugin/releases/latest) and extract it separately. For example, on Windows x64 choose `immich-view-windows-amd64.zip`. Follow the [gateway guide](immich/README.md) before connecting the phone. The [Windows Filestash build](filestash/windows/README.md) has its own dependencies, including an external noncommercial OIDC plugin. The ZIPs contain the build scripts for that profile.
 
 On Windows use `Get-FileHash -Algorithm SHA256 .\filestash-indexer-windows-amd64.zip`. On Linux use `sha256sum`, on macOS `shasum -a 256`, followed by the ZIP name. If your OS blocks unsigned executables, you can build the source locally.
 
@@ -97,4 +104,10 @@ go test ./...
 go build -trimpath -o filestash-indexer .
 ```
 
-Release maintainers can run `python3 scripts/notices.py` to review notices and `python3 scripts/release.py v0.2.0` from a clean Git checkout to package all six targets. Each release ZIP includes the standalone source, the overlay and [third-party notices](THIRD_PARTY_NOTICES.txt). See [GNU AGPL version 3](LICENSE) and the [upstream Filestash project](https://github.com/mickael-kerjean/filestash).
+Run `go vet ./...` and `go test -count=1 ./...` in **both** the root and the independent `immich/` module. To verify the two binaries together, run `python3 scripts/check_catalog.py /path/to/filestash-indexer /path/to/immich-view`. The check uses temporary media and its own SQLite database.
+
+### Releases
+
+From a clean checkout with Go 1.27.x and Python 3.11+, run `python3 scripts/release.py vX.Y.Z` with a numeric version. Each component has six targets. The script checks the [indexer notices](THIRD_PARTY_NOTICES.txt) and [gateway notices](immich/THIRD_PARTY_NOTICES.txt). Run `python3 scripts/notices.py` from the root or `python3 ../scripts/notices.py` from the gateway directory to review dependency changes.
+
+Pushing a version tag such as `v0.3.0` runs the [test and release workflow](https://github.com/maintainer64/filestash-indexer-plugin/blob/main/.github/workflows/ci.yml). It publishes the two sets of standalone ZIPs and SHA256SUMS only after tests and the Windows profile build pass. Each ZIP contains one executable, both services' sources and the Filestash overlays. See [GNU AGPL version 3](LICENSE) and the [upstream Filestash project](https://github.com/mickael-kerjean/filestash).

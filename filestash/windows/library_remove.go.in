@@ -1,0 +1,88 @@
+// Filestash library. AGPL-3.0.
+package files
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+var errCopyChanged = errors.New("duplicate changed or unsafe")
+
+// Reject ambiguous names rather than cleaning them into a different file.
+// The index uses '/' even on Windows.
+func validCopyPath(rel string) bool {
+	if rel == "." || !fs.ValidPath(rel) || strings.ContainsAny(rel, "\\\x00:<>\"|?*") {
+		return false
+	}
+	for part := range strings.SplitSeq(rel, "/") {
+		if len(part) > 1020 || strings.HasSuffix(part, " ") || strings.HasSuffix(part, ".") {
+			return false
+		}
+		for _, r := range part {
+			if r < 32 {
+				return false
+			}
+		}
+	}
+	_, err := filepath.Localize(rel)
+	return err == nil
+}
+
+func duplicateStamp(root *os.Root, rel string, size int64) (string, error) {
+	if root == nil || size <= 0 || !validCopyPath(rel) {
+		return "", errCopyChanged
+	}
+	return copyVersion(root, rel, size)
+}
+
+// One worker compares a pair in bounded blocks. Charge both reads, including
+// the final block of a small file, so many small files cannot bypass the cap.
+func compareCopies(ctx context.Context, a, b io.Reader, size int64) error {
+	const block = 256 << 10
+	const budget = 32 << 20
+	if size <= 0 {
+		return errCopyChanged
+	}
+	x, y := make([]byte, min(size, block)), make([]byte, min(size, block))
+	for left := size; left > 0; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		start := time.Now()
+		n := min(left, block)
+		if _, err := io.ReadFull(a, x[:n]); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if _, err := io.ReadFull(b, y[:n]); err != nil {
+			return err
+		}
+		if delay := time.Duration(2*n)*time.Second/budget - time.Since(start); delay > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(delay):
+			}
+		}
+		if !bytes.Equal(x[:n], y[:n]) {
+			return errCopyChanged
+		}
+		left -= n
+	}
+	// Require actual EOF on both streams, even if their prefixes match.
+	for _, r := range []io.Reader{a, b} {
+		if n, err := r.Read(x[:1]); n != 0 || err != io.EOF {
+			return errCopyChanged
+		}
+	}
+	return ctx.Err()
+}

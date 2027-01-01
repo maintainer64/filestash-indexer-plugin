@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package the standalone indexer, source, Filestash overlay and instructions."""
+"""Build separate indexer and Immich View archives from one source tree."""
 import hashlib
 import os
 from pathlib import Path
@@ -31,36 +31,46 @@ def main(version):
     tracked = subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\0")
     source = {}
     for path in sorted(filter(None, tracked)):
-        if path.startswith(("docs/", "filestash/", "scripts/")) or path.endswith(".go") or path in {
+        if path.startswith(("docs/", "filestash/", "scripts/", "immich/")) or path.endswith(".go") or path in {
             "README.md", "LICENSE", "THIRD_PARTY_NOTICES.txt", "go.mod", "go.sum",
         }:
-            if Path(path).is_symlink() or not path.endswith(
-                (".go", ".py", ".go.in", ".js", ".mjs", ".css", ".patch", ".md", ".txt", ".mod", ".sum", "LICENSE")
-            ):
+            if Path(path).is_symlink() or (path not in {"immich/client.example.yml", "filestash/windows/.gitattributes"} and not path.endswith(
+                (".go", ".py", ".go.in", ".js", ".mjs", ".css", ".patch", ".md", ".txt", ".mod", ".sum", ".html", "LICENSE")
+            )):
                 raise SystemExit("Unexpected file " + path)
             source[path] = Path(path).read_bytes()
-    for required in ("README.md", "LICENSE", "THIRD_PARTY_NOTICES.txt", "main.go", "filestash/apply.py"):
+    for required in ("README.md", "LICENSE", "THIRD_PARTY_NOTICES.txt", "main.go", "filestash/apply.py",
+                     "immich/main.go", "immich/go.mod", "immich/go.sum", "immich/README.md",
+                     "filestash/windows/build.py", "filestash/windows/README.md"):
         if required not in source:
             raise SystemExit("Missing " + required)
-    if subprocess.check_output([sys.executable, "scripts/notices.py"], env=env) != source["THIRD_PARTY_NOTICES.txt"]:
-        raise SystemExit("Review and refresh THIRD_PARTY_NOTICES.txt with this toolchain")
+    for base in ("", "immich/"):
+        notices = base + "THIRD_PARTY_NOTICES.txt"
+        actual = subprocess.check_output([sys.executable, ROOT / "scripts/notices.py"],
+                                         cwd=ROOT / base, env=env)
+        if actual != source.get(notices):
+            raise SystemExit("Review and refresh " + notices + " with this toolchain")
     sums = []
     with tempfile.TemporaryDirectory() as tmp:
-        for system, arch in TARGETS:
-            basename = f"filestash-indexer-{system}-{arch}"
-            name = basename + (".exe" if system == "windows" else "")
-            binary = Path(tmp) / name
-            print("Building", name, flush=True)
-            subprocess.run(["go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false",
-                            "-ldflags", f"-s -w -X main.version={version}", "-o", str(binary), "."],
-                           check=True, env=dict(env, GOOS=system, GOARCH=arch))
-            archive = OUT / (basename + ".zip")
-            with zipfile.ZipFile(archive, "w") as z:
-                entry(z, name, binary.read_bytes(), True)
-                entry(z, "VERSION", (version + "\n").encode())
-                for path, data in source.items():
-                    entry(z, path, data)
-            sums.append(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n")
+        for component, folder in [("filestash-indexer", ROOT), ("immich-view", ROOT / "immich")]:
+            for system, arch in TARGETS:
+                basename = f"{component}-{system}-{arch}"
+                name = basename + (".exe" if system == "windows" else "")
+                binary = Path(tmp) / name
+                print("Building", name, flush=True)
+                flags = "-s -w"
+                if component == "filestash-indexer":
+                    flags += f" -X main.version={version}"
+                subprocess.run(["go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false",
+                                "-ldflags", flags, "-o", str(binary), "."], cwd=folder,
+                               check=True, env=dict(env, GOOS=system, GOARCH=arch))
+                archive = OUT / (basename + ".zip")
+                with zipfile.ZipFile(archive, "w") as z:
+                    entry(z, name, binary.read_bytes(), True)
+                    entry(z, "VERSION", (version + "\n").encode())
+                    for path, data in source.items():
+                        entry(z, path, data)
+                sums.append(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n")
     (OUT / "SHA256SUMS").write_bytes("".join(sums).encode())
 
 

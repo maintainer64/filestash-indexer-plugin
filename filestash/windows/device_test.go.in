@@ -1,0 +1,229 @@
+package session
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mickael-kerjean/filestash/server/pkg/config"
+	"github.com/mickael-kerjean/filestash/server/pkg/core"
+	"github.com/mickael-kerjean/filestash/server/pkg/env"
+	"github.com/mickael-kerjean/filestash/server/pkg/kernel"
+	"github.com/mickael-kerjean/filestash/server/pkg/token"
+	local "github.com/mickael-kerjean/filestash/server/plugin/plg_backend_local"
+	"golang.org/x/crypto/bcrypt"
+	"golang.org/x/time/rate"
+)
+
+const deviceHost = "files.example.org"
+
+type deviceTransport func(*http.Request) (*http.Response, error)
+
+func (f deviceTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestDeviceGrant(t *testing.T) {
+	t.Setenv("FILESTASH_HOST", deviceHost)
+	t.Setenv("FILESTASH_OIDC_ISSUER", "https://auth.example.org")
+	t.Setenv("FILESTASH_OIDC_CLIENT_ID", "sample-client")
+	// Exercise the real backend, mapping and cookie handling with a disposable
+	// directory and fake Authelia transport. No external requests or credentials.
+	oldPath, oldCfg, oldKey := env.CONFIG_PATH, config.Config, env.SECRET_KEY
+	oldTransport, oldRate := deviceHTTP.Transport, starts
+	t.Cleanup(func() {
+		env.CONFIG_PATH, config.Config = oldPath, oldCfg
+		config.InitSecretDerivate(oldKey)
+		deviceHTTP.Transport, starts = oldTransport, oldRate
+		devices.Clear()
+	})
+	starts = rate.NewLimiter(rate.Inf, 1)
+	env.CONFIG_PATH = t.TempDir()
+	config.Config = config.NewConfiguration()
+	config.InitSecretDerivate(rand.Text()[:16])
+	password, secret, access, code := rand.Text(), rand.Text(), rand.Text(), rand.Text()
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = local.Register(t.TempDir(), hash); err != nil {
+		t.Fatal(err)
+	}
+	// Windows cannot remove the temporary directory while the backend holds it open.
+	defer kernel.Backend.Get("local").(*local.Local).DuplicateRoot().Close()
+	raw, _ := json.Marshal(map[string]any{
+		"general":     map[string]any{"secret_key": env.SECRET_KEY, "force_ssl": true},
+		"connections": []map[string]string{{"type": "local", "label": "Files"}},
+		"middleware": map[string]any{
+			"identity_provider": map[string]string{"type": "openid", "params": `{"Client_ID":"sample-client","Client_Secret":"` + secret + `","OpenID_Config_URL":"https://auth.example.org/.well-known/openid-configuration"}`},
+			"attribute_mapping": map[string]string{"params": `{"Files":{"username":"{{ .preferred_username }}","path":"/","password":"` + password + `","type":"local"}}`},
+		},
+	})
+	if err = config.SaveConfig(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err = config.Config.Load(); err != nil {
+		t.Fatal(err)
+	}
+	response := "authorization_pending"
+	polls := 0
+	deviceHTTP.Transport = deviceTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Scheme != "https" || r.Host != "auth.example.org" || r.URL.RawQuery != "" {
+			t.Fatal("wrong destination")
+		}
+		var body string
+		status := 200
+		if r.Method == "POST" {
+			if u, p, ok := r.BasicAuth(); !ok || u != "sample-client" || p != secret {
+				t.Fatal("wrong client")
+			}
+		}
+		switch r.URL.Path {
+		case "/api/oidc/device-authorization":
+			if r.FormValue("client_id") != "sample-client" {
+				t.Fatal("wrong client ID in device form")
+			}
+			body = `{"verification_uri":"` + verificationURL() + `","user_code":"TEST1234","device_code":"` + code + `","interval":10,"expires_in":599}`
+		case "/api/oidc/token":
+			polls++
+			if r.FormValue("device_code") != code || r.FormValue("grant_type") != deviceGrant {
+				t.Fatal("bad token request")
+			}
+			status = 400
+			body = `{"error":"` + response + `"}`
+			if response == "success" || response == "no-user" {
+				status = 200
+				body = `{"access_token":"` + access + `","token_type":"Bearer"}`
+			}
+		case "/api/oidc/userinfo":
+			if r.Header.Get("Authorization") != "Bearer "+access || r.Method != "GET" {
+				t.Fatal("userinfo auth")
+			}
+			body = `{"sub":"test-sub","preferred_username":"example"}`
+			if response == "no-user" {
+				body = `{"sub":"unknown"}`
+			}
+		default:
+			t.Fatal("unexpected endpoint")
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}}, nil
+	})
+	do := func(action, origin string, handle *http.Cookie, want int) *http.Response {
+		t.Helper()
+		req := httptest.NewRequest("POST", "https://"+deviceHost+"/api/session/device/"+action, nil)
+		req.Header.Set("Origin", origin)
+		req.Header.Set("X-Filestash-Device", "1")
+		if handle != nil {
+			req.AddCookie(handle)
+		}
+		w := httptest.NewRecorder()
+		app := &core.App{Context: context.Background()}
+		if action == "start" {
+			DeviceStart(app, w, req)
+		} else {
+			DevicePoll(app, w, req)
+		}
+		res := w.Result()
+		if w.Code != want {
+			t.Fatalf("%s: got %d want %d", action, w.Code, want)
+		}
+		if want != 204 && token.FromCookies(res.Cookies()) != "" {
+			t.Fatal("session without authorization")
+		}
+		for _, s := range []string{code, secret, access, password} {
+			if strings.Contains(w.Body.String()+res.Header.Get("Set-Cookie"), s) {
+				t.Fatal("disclosure")
+			}
+		}
+		return res
+	}
+	const origin = "https://" + deviceHost
+	start := func() (*http.Cookie, *deviceLogin) {
+		res := do("start", origin, nil, 200)
+		handle := res.Cookies()[0]
+		if handle.Name != deviceCookie || !handle.HttpOnly || !handle.Secure || handle.SameSite != http.SameSiteStrictMode {
+			t.Fatal("unsafe cookie")
+		}
+		v, ok := devices.Load(handle.Value)
+		if !ok {
+			t.Fatal("no handle")
+		}
+		return handle, v.(*deviceLogin)
+	}
+	do("start", "https://other.example", nil, 403)
+	do("poll", origin, nil, 410)
+	c, d := start()
+	do("poll", "https://other.example", c, 403)
+	do("poll", origin, c, 202)
+	if polls != 0 {
+		t.Fatal("early poll")
+	}
+	d.next = time.Time{}
+	do("poll", origin, c, 202)
+	if polls != 1 {
+		t.Fatal("poll missing")
+	}
+	response = "slow_down"
+	d.next = time.Time{}
+	do("poll", origin, c, 202)
+	if d.interval != 15*time.Second {
+		t.Fatal("slow_down ignored")
+	}
+	response = "success"
+	d.next = time.Time{}
+	res := do("poll", origin, c, 204)
+	for _, c := range res.Cookies() {
+		if c.Name == "auth" && (!c.HttpOnly || !c.Secure) {
+			t.Fatal("unsafe session cookie")
+		}
+	}
+	app := &core.App{Authorization: token.FromCookies(res.Cookies())}
+	session, err := FromRequest(httptest.NewRequest("GET", "/api/session/token", nil), app)
+	if err != nil || session["username"] != "example" || session["type"] != "local" {
+		t.Fatal("missing session")
+	}
+	do("poll", origin, c, 410)
+	for outcome, status := range map[string]int{"access_denied": 403, "expired_token": 410, "no-user": 502, "invalid_grant": 502, "expired": 410} {
+		c, d = start()
+		response = outcome
+		d.next = time.Time{}
+		if outcome == "expired" {
+			d.expires = time.Time{}
+		}
+		do("poll", origin, c, status)
+		do("poll", origin, c, 410)
+	}
+}
+
+func TestFinderRoutes(t *testing.T) {
+	t.Setenv("FILESTASH_HOST", deviceHost)
+	const webkit = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)"
+	for _, tc := range []struct{ ua, query, destination string }{
+		{webkit, "", "/files/"},
+		{webkit, "?next=/api/session/token", "/api/session/token"},
+		{webkit, "?next=%2Fapi%2Fsession%2Ftoken", "/api/session/token"},
+		{webkit, "?next=https://example.org/", ""},
+		{webkit + " Version/18.6 Safari/605.1.15", "", ""},
+		{webkit + " Chrome/137.0.0.0 Safari/537.36", "", ""},
+		{"Mozilla/5.0 (iPhone) AppleWebKit/605.1.15", "", ""},
+	} {
+		req := httptest.NewRequest("GET", "https://"+deviceHost+"/login"+tc.query, nil)
+		req.Header.Set("User-Agent", tc.ua)
+		ok := DeviceWindow(req, nil)
+		if ok != (tc.destination != "") {
+			t.Fatalf("wrong route for %+v", tc)
+		}
+		if !ok {
+			continue
+		}
+		w := httptest.NewRecorder()
+		DevicePage(w, req)
+		if !strings.Contains(w.Body.String(), deviceHost+"/mac") || !strings.Contains(w.Body.String(), "location.replace('"+tc.destination+"')") || strings.Contains(w.Body.String(), "__NONCE__") || w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("wrong completion for %+v", tc)
+		}
+	}
+}

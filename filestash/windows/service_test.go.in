@@ -1,0 +1,91 @@
+package main
+
+import (
+	"bytes"
+	"crypto/rand"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/mickael-kerjean/filestash/server/pkg/config"
+	"github.com/mickael-kerjean/filestash/server/pkg/deployment"
+	"github.com/mickael-kerjean/filestash/server/pkg/env"
+)
+
+func configureProfile(t *testing.T) {
+	t.Helper()
+	t.Setenv("FILESTASH_HOST", "files.example.org")
+	t.Setenv("FILESTASH_OIDC_ISSUER", "https://auth.example.org")
+	t.Setenv("FILESTASH_OIDC_CLIENT_ID", "sample-client")
+	t.Setenv("FILESTASH_ROOT", t.TempDir())
+	t.Setenv("FILESTASH_PATH", t.TempDir())
+	t.Setenv("FILESTASH_KEYS", t.TempDir())
+	t.Setenv("FILESTASH_THUMBNAILS", "")
+	if err := deployment.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDeployment(t *testing.T) {
+	configureProfile(t)
+	if !deployment.MatchesHost("files.example.org:443") || deployment.MatchesHost("files.example.org.invalid") {
+		t.Fatal("host check")
+	}
+	root := os.Getenv("FILESTASH_ROOT")
+	private := filepath.Join(root, "private")
+	if err := os.Mkdir(private, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for key, value := range map[string]string{
+		"FILESTASH_HOST": "other.example.org:8443", "FILESTASH_OIDC_ISSUER": "http://auth.example.org",
+		"FILESTASH_OIDC_CLIENT_ID": "", "FILESTASH_PATH": root,
+		"FILESTASH_KEYS": private, "FILESTASH_THUMBNAILS": private, "FILESTASH_ROOT": "../relative",
+	} {
+		t.Run(key, func(t *testing.T) {
+			t.Setenv(key, value)
+			if deployment.Validate() == nil {
+				t.Fatal("unsafe settings accepted")
+			}
+		})
+	}
+}
+
+func TestSetup(t *testing.T) {
+	configureProfile(t)
+	oldPath, oldCfg, oldKey := env.CONFIG_PATH, config.Config, env.SECRET_KEY
+	t.Cleanup(func() {
+		env.CONFIG_PATH, config.Config = oldPath, oldCfg
+		config.InitSecretDerivate(oldKey)
+	})
+	env.CONFIG_PATH = filepath.Join(os.Getenv("FILESTASH_PATH"), "state", "config")
+	config.Config = config.NewConfiguration()
+	secret := []byte(rand.Text() + rand.Text())
+	if err := os.WriteFile(deployment.KeyFile("filestash.oidc"), secret, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := setup(); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(filepath.Join(env.CONFIG_PATH, "config.json"))
+	if err != nil || bytes.Contains(body, secret) {
+		t.Fatal("missing or unencrypted configuration")
+	}
+	local, err := os.ReadFile(filepath.Join(os.Getenv("FILESTASH_PATH"), "local.env"))
+	if err != nil || !strings.HasPrefix(string(local), "FILESTASH_ACCESS_HASH=$2") || bytes.Contains(local, secret) {
+		t.Fatal("invalid local.env")
+	}
+	if err := config.Config.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateConfig(); err != nil {
+		t.Fatal(err)
+	}
+	if err := setup(); err == nil {
+		t.Fatal("setup overwrote the previous installation")
+	}
+	t.Setenv("FILESTASH_OIDC_ISSUER", "https://elsewhere.invalid")
+	if validateConfig() == nil {
+		t.Fatal("wrong provider accepted")
+	}
+}

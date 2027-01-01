@@ -1,0 +1,152 @@
+package admin
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/mickael-kerjean/filestash/server/pkg/config"
+	"github.com/mickael-kerjean/filestash/server/pkg/env"
+	"github.com/mickael-kerjean/filestash/server/pkg/utils"
+)
+
+type catalogTransport func(*http.Request) (*http.Response, error)
+
+func (f catalogTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestCatalogConsole(t *testing.T) {
+	t.Setenv("FILESTASH_HOST", "files.example.org")
+	oldFile, oldClient, oldConfig, oldPath, oldClear, oldKey := catalogAdminFile, catalogAdminHTTP, config.Config, env.CONFIG_PATH, ClearThumbnails, env.SECRET_KEY_DERIVATE_FOR_ADMIN
+	oldImmichFile := immichAdminFile
+	t.Cleanup(func() {
+		catalogAdminFile, catalogAdminHTTP, config.Config, env.CONFIG_PATH, ClearThumbnails, env.SECRET_KEY_DERIVATE_FOR_ADMIN = oldFile, oldClient, oldConfig, oldPath, oldClear, oldKey
+		immichAdminFile = oldImmichFile
+	})
+	config.Config = config.NewConfiguration()
+	env.CONFIG_PATH = t.TempDir()
+	env.SECRET_KEY_DERIVATE_FOR_ADMIN = strings.Repeat("x", 32)
+	key := strings.Repeat("a", 48)
+	phoneKey := strings.Repeat("b", 48)
+	catalogAdminFile = filepath.Join(t.TempDir(), "admin.key")
+	immichAdminFile = filepath.Join(t.TempDir(), "immich-admin.token")
+	if err := os.WriteFile(catalogAdminFile, []byte(key), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var n, clears int
+	ClearThumbnails = func() (int, int64, error) { clears++; return 3, 123, nil }
+	catalogAdminHTTP = &http.Client{Transport: catalogTransport(func(r *http.Request) (*http.Response, error) {
+		n++
+		if r.URL.Host != "127.0.0.1:8335" || r.Header.Get("Authorization") != "Bearer "+key || r.Header.Get("Cookie") != "" || r.Header.Get("Origin") != "" || r.URL.RawQuery != "" {
+			t.Fatal("unsafe admin proxy")
+		}
+		data := `{"token":"fsi_sample"}`
+		if r.URL.Path == "/v1/admin/cache" {
+			data = `{"clear":true}`
+		} else if r.URL.Path != "/v1/admin/mcp" {
+			t.Fatal("unexpected route")
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(data)), Header: http.Header{}}, nil
+	})}
+	request := func(method, resource, origin, body string, login bool, source string) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(method, "https://files.example.org/admin/api/catalog/"+resource, strings.NewReader(body))
+		r.RemoteAddr = "127.0.0.1:12345"
+		if origin != "" {
+			r.Header.Set("Origin", origin)
+		}
+		r.Header.Set("X-Forwarded-Proto", "https")
+		r.Header.Set("X-Forwarded-For", source)
+		r.Header.Set("X-Requested-With", "XmlHttpRequest")
+		r.Header.Set("Content-Type", "application/json")
+		if login {
+			raw, _ := json.Marshal(NewAdminToken())
+			token, err := utils.EncryptString(env.SECRET_KEY_DERIVATE_FOR_ADMIN, string(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.AddCookie(&http.Cookie{Name: env.COOKIE_NAME_ADMIN, Value: token})
+		}
+		w := httptest.NewRecorder()
+		AdminOnly(CatalogAdmin(resource))(nil, w, r)
+		if strings.Contains(w.Body.String(), key) || strings.Contains(w.Body.String(), phoneKey) {
+			t.Fatal("key reflected")
+		}
+		return w
+	}
+	send := func(resource, origin, body string, login bool, source string) *httptest.ResponseRecorder {
+		return request("POST", resource, origin, body, login, source)
+	}
+	const origin = "https://files.example.org"
+	const loop = "127.0.0.1"
+	send("mcp", origin, "{}", false, loop) // setup wizard
+	config.Config.Get("auth.admin").Set("configured")
+	send("mcp", origin, "{}", false, loop)
+	send("mcp", "https://elsewhere.invalid", "{}", true, loop)
+	send("mcp", origin, "{}", true, "192.0.2.20")
+	send("mcp", "", "{}", true, loop)
+	send("other", origin, "{}", true, loop)
+	send("cache", origin, "{}", true, loop)
+	if n != 0 || clears != 0 {
+		t.Fatal("rejected request escaped")
+	}
+	w := send("mcp", origin, "{}", true, loop)
+	if n != 1 || w.Code != 200 || !strings.Contains(w.Body.String(), "fsi_sample") || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatal("issue failed", w.Code)
+	}
+	w = send("cache", origin, `{"confirm":true}`, true, loop)
+	if n != 2 || clears != 1 || w.Code != 200 || !strings.Contains(w.Body.String(), `"removed":3`) {
+		t.Fatal("clear failed")
+	}
+
+	// Never fall back to the indexer's credential when the phone key is missing.
+	if w := request("GET", "immich", "", "", true, loop); w.Code != 503 || n != 2 {
+		t.Fatal("missing Immich key")
+	}
+	if err := os.WriteFile(immichAdminFile, []byte(phoneKey+"\r\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const update = `{"enabled":false}`
+	calls := 0
+	reply := update
+	catalogAdminHTTP = &http.Client{Transport: catalogTransport(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if r.URL.String() != "http://127.0.0.1:8340/v1/admin/immich" ||
+			r.Header.Get("Authorization") != "Bearer "+phoneKey || r.Header.Get("Cookie") != "" ||
+			r.Header.Get("Origin") != "" || r.Header.Get("X-Forwarded-For") != "" {
+			t.Fatal("unsafe Immich proxy")
+		}
+		if calls == 2 {
+			data, err := io.ReadAll(r.Body)
+			if err != nil || string(data) != update || r.Method != "POST" || r.Header.Get("Content-Type") != "application/json" {
+				t.Fatal("incorrect Immich update")
+			}
+		} else if r.Method != "GET" || r.ContentLength != 0 {
+			t.Fatal("incorrect Immich read")
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(reply)), Header: http.Header{}}, nil
+	})}
+	send("immich", origin, update, false, loop)
+	send("immich", "https://elsewhere.invalid", update, true, loop)
+	send("immich", origin, update, true, "192.0.2.20")
+	send("immich", "", update, true, loop)
+	send("immich", origin, "{", true, loop)
+	request("DELETE", "immich", origin, update, true, loop)
+	if calls != 0 {
+		t.Fatal("untrusted Immich request forwarded")
+	}
+	get := request("GET", "immich", "", "", true, loop)
+	post := send("immich", origin, update, true, loop)
+	if calls != 2 || get.Code != 200 || post.Code != 200 || get.Body.String() != update ||
+		post.Body.String() != update || get.Header().Get("Cache-Control") != "no-store" {
+		t.Fatal("Immich console unavailable")
+	}
+	reply = `{"token":"` + phoneKey + `"}`
+	if w := request("GET", "immich", "", "", true, loop); w.Code != 502 || w.Body.Len() != 0 {
+		t.Fatal("Immich response leaked a credential")
+	}
+}

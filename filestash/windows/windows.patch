@@ -1,0 +1,899 @@
+diff --git a/cmd/main.go b/cmd/main.go
+index 9317378d55809200cee6d12196836758e53ab182..658b6f7b294098c5580a05e25e0eea4c6bfbaa6c 100644
+--- a/cmd/main.go
++++ b/cmd/main.go
+@@ -2,6 +2,7 @@ package main
+ 
+ import (
+ 	"context"
++	"fmt"
+ 	"os"
+ 	"os/signal"
+ 	"syscall"
+@@ -21,13 +22,17 @@ import (
+ )
+ 
+ func main() {
+-	Run(mux.NewRouter())
++	if err := start(); err != nil {
++		fmt.Fprintln(os.Stderr, err)
++		os.Exit(1)
++	}
+ }
+ 
+ func Run(router *mux.Router) {
+ 	check(env.Init(), "Environment assertion failed. err=%s")
+ 	check(InitLogger(), "Logger init failed. err=%s")
+ 	check(InitConfig(), "Config init failed. err=%s")
++	check(validateConfig(), "Invalid Windows profile. err=%s")
+ 	check(extension.Discovery(), "Plugin Discovery failed. err=%s")
+ 	check(extension.InitPluginList(embed.EmbedPluginList, extension.All()), "Plugin Initialisation failed. err=%s")
+ 	check(workflow.Init(), "Worklow Initialisation failure. err=%s")
+diff --git a/go.mod b/go.mod
+index 7855f8370ac2a05dc339a9352cc3d0f496185186..7544cccae59d65011ebf40675b6729e85db44004 100644
+--- a/go.mod
++++ b/go.mod
+@@ -92,6 +92,7 @@ require (
+ 	github.com/crewjam/httperr v0.2.0 // indirect
+ 	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.2.0 // indirect
+ 	github.com/dgryski/go-rendezvous v0.0.0-20200823014737-9f7001d12a5f // indirect
++	github.com/disintegration/imaging v1.6.2
+ 	github.com/dustin/go-humanize v1.0.1 // indirect
+ 	github.com/emirpasic/gods v1.18.1 // indirect
+ 	github.com/envoyproxy/go-control-plane/envoy v1.36.0 // indirect
+@@ -99,6 +100,7 @@ require (
+ 	github.com/felixge/httpsnoop v1.0.4 // indirect
+ 	github.com/flynn/noise v1.1.0 // indirect
+ 	github.com/fogleman/gg v1.3.0 // indirect
++	github.com/gen2brain/h265 v0.3.4
+ 	github.com/geoffgarside/ber v1.2.0 // indirect
+ 	github.com/go-asn1-ber/asn1-ber v1.5.8-0.20250403174932-29230038a667 // indirect
+ 	github.com/go-crypt/x v0.4.17 // indirect
+diff --git a/go.sum b/go.sum
+index cc275862d04571f76d419dffef249d8131b23c52..6d3b285b35285b1348a6696d022c92d44c0644d0 100644
+--- a/go.sum
++++ b/go.sum
+@@ -94,6 +94,8 @@ github.com/decred/dcrd/dcrec/secp256k1/v4 v4.2.0 h1:8UrgZ3GkP4i/CLijOJx79Yu+etly
+ github.com/decred/dcrd/dcrec/secp256k1/v4 v4.2.0/go.mod h1:v57UDF4pDQJcEfFUCRop3lJL149eHGSe9Jvczhzjo/0=
+ github.com/dgryski/go-rendezvous v0.0.0-20200823014737-9f7001d12a5f h1:lO4WD4F/rVNCu3HqELle0jiPLLBs70cWOduZpkS1E78=
+ github.com/dgryski/go-rendezvous v0.0.0-20200823014737-9f7001d12a5f/go.mod h1:cuUVRXasLTGF7a8hSLbxyZXjz+1KgoB3wDUb6vlszIc=
++github.com/disintegration/imaging v1.6.2 h1:w1LecBlG2Lnp8B3jk5zSuNqd7b4DXhcjwek1ei82L+c=
++github.com/disintegration/imaging v1.6.2/go.mod h1:44/5580QXChDfwIclfc/PCwrr44amcmDAg8hxG0Ewe4=
+ github.com/dsnet/try v0.0.3 h1:ptR59SsrcFUYbT/FhAbKTV6iLkeD6O18qfIWRml2fqI=
+ github.com/dsnet/try v0.0.3/go.mod h1:WBM8tRpUmnXXhY1U6/S8dt6UWdHTQ7y8A5YSkRCkq40=
+ github.com/duosecurity/duo_universal_golang v1.2.1 h1:yR9CJ0Gh1rfBnZ5UwlMjymYeQ3N0/LcRVuNNx/h1J3Y=
+@@ -120,6 +122,8 @@ github.com/fogleman/gg v1.3.0 h1:/7zJX8F6AaYQc57WQCyN9cAIz+4bCJGO9B+dyW29am8=
+ github.com/fogleman/gg v1.3.0/go.mod h1:R/bRT+9gY/C5z7JzPU0zXsXHKM4/ayA+zqcVNZzPa1k=
+ github.com/fsnotify/fsnotify v1.7.0 h1:8JEhPFa5W2WU7YfeZzPNqzMP6Lwt7L2715Ggo0nosvA=
+ github.com/fsnotify/fsnotify v1.7.0/go.mod h1:40Bi/Hjc2AVfZrqy+aj+yEI+/bRxZnMJyTJwOpGvigM=
++github.com/gen2brain/h265 v0.3.4 h1:TY2Vxp+QbrTJTkfKe2ooOpJdN1Ox+hkRL0eNaJLVsrw=
++github.com/gen2brain/h265 v0.3.4/go.mod h1:xR/WG8zUmzFC4GpeiRwBX/ERtlu3hamQcAgD76/8rcI=
+ github.com/geoffgarside/ber v1.1.0/go.mod h1:jVPKeCbj6MvQZhwLYsGwaGI52oUorHoHKNecGT85ZCc=
+ github.com/geoffgarside/ber v1.2.0 h1:/loowoRcs/MWLYmGX9QtIAbA+V/FrnVLsMMPhwiRm64=
+ github.com/geoffgarside/ber v1.2.0/go.mod h1:jVPKeCbj6MvQZhwLYsGwaGI52oUorHoHKNecGT85ZCc=
+@@ -444,6 +448,7 @@ golang.org/x/crypto v0.59.0 h1:xS2jhqYbzNrpvkWP2YTDf4TJwBy3ykR03i8vFDxEc7c=
+ golang.org/x/crypto v0.59.0/go.mod h1:veDyUwATGs3c+vN3VfTbzViMGXeTBk3WyhBOkn+F/4U=
+ golang.org/x/exp v0.0.0-20260410095643-746e56fc9e2f h1:W3F4c+6OLc6H2lb//N1q4WpJkhzJCK5J6kUi1NTVXfM=
+ golang.org/x/exp v0.0.0-20260410095643-746e56fc9e2f/go.mod h1:J1xhfL/vlindoeF/aINzNzt2Bket5bjo9sdOYzOsU80=
++golang.org/x/image v0.0.0-20191009234506-e7c1f5e7dbb8/go.mod h1:FeLwcggjj3mMvU+oOTbSwawSJRM1uh48EjtB4UJZlP0=
+ golang.org/x/image v0.39.0 h1:skVYidAEVKgn8lZ602XO75asgXBgLj9G/FE3RbuPFww=
+ golang.org/x/image v0.39.0/go.mod h1:sIbmppfU+xFLPIG0FoVUTvyBMmgng1/XAMhQ2ft0hpA=
+ golang.org/x/mod v0.2.0/go.mod h1:s0Qsj1ACt9ePp/hMypM3fl4fZqREWJwdYDEqhRiZZUA=
+diff --git a/public/assets/boot/router_frontoffice.js b/public/assets/boot/router_frontoffice.js
+index e7780b705c9435d853379909eb55b20a01c9479d..6f8a7369562d89f69b9d58b3e8e05b417c0711aa 100644
+--- a/public/assets/boot/router_frontoffice.js
++++ b/public/assets/boot/router_frontoffice.js
+@@ -3,6 +3,7 @@ const routes = {
+     "/logout": "/pages/ctrl_logout.js",
+ 
+     "/": "/pages/ctrl_homepage.js",
++    "/library": "/pages/ctrl_filespage.js",
+     "/files/.*": "/pages/ctrl_filespage.js",
+     "/view/.*": "/pages/ctrl_viewerpage.js",
+     // /tags/.* -> "pages/ctrl_tags.js",
+diff --git a/public/assets/components/decorator_shell_filemanager.js b/public/assets/components/decorator_shell_filemanager.js
+index a499e5efeedcbefd8a2223664ffa2c947fb1c7d0..6b5de3839e68f49196ee67073e11cb54fed4dadf 100644
+--- a/public/assets/components/decorator_shell_filemanager.js
++++ b/public/assets/components/decorator_shell_filemanager.js
+@@ -9,13 +9,13 @@ import { init as initBreadcrumb } from "../components/breadcrumb.js";
+ import ctrlSidebar, { init as initSidebar } from "./sidebar.js";
+ import { isAlreadyFocused } from "../pages/filespage/helper.js";
+ 
+-export default function(ctrl) {
++export default function(ctrl, describe = () => null) {
+     const urlToPath = (pathname = "") => decodeURIComponent(pathname.split("/").filter((_, i) => i !== 1).join("/"));
+     const $page = createElement(`
+         <div class="component_filemanager_shell" style="flex-direction:row">
+             <aside data-bind="sidebar" class="hidden"></aside>
+             <div style="width:100%;display:flex;flex-direction:column;">
+-                <component-breadcrumb path="${safe(urlToPath(history.state.previous))}"></component-breadcrumb>
++                <component-breadcrumb path="${safe(urlToPath(history.state?.previous))}"></component-breadcrumb>
+                 <main id="main" data-bind="filemanager-children"></main>
+             </div>
+         </div>
+@@ -26,15 +26,16 @@ export default function(ctrl) {
+ 
+         // feature1: setup the breadcrumb path
+         const $breadcrumb = qs($page, "component-breadcrumb");
+-        $breadcrumb.setAttribute("path", urlToPath(fromHref(location.pathname + location.hash)));
++        const locationInfo = describe();
++        $breadcrumb.setAttribute("path", locationInfo?.breadcrumb ?? urlToPath(fromHref(location.pathname + location.hash)));
+ 
+         // feature2: setup the childrens
+         const $main = qs($page, `[data-bind="filemanager-children"]`);
+         $main.classList.remove("hidden");
+         ctrl(createRender($main));
+-        ctrlSidebar(createRender(qs($page, `[data-bind="sidebar"]`)), {});
++        ctrlSidebar(createRender(qs($page, `[data-bind="sidebar"]`)), { path: locationInfo?.directory });
+         onDestroy(async() => {
+-            if ((history.state.previous || "").startsWith("/view/") && location.pathname.startsWith("/files/")) {
++            if ((history.state?.previous || "").startsWith("/view/") && location.pathname.startsWith("/files/")) {
+                 await animate($main, { time: 100, keyframes: slideYOut(20), fill: "none" });
+                 $main.classList.add("hidden");
+             }
+diff --git a/public/assets/components/sidebar.js b/public/assets/components/sidebar.js
+index 76d20e3e639fbfbdea615c0e2a9baceea100110f..3f7d082b63cfe955809b1cc2939d02b093bb17c5 100644
+--- a/public/assets/components/sidebar.js
++++ b/public/assets/components/sidebar.js
+@@ -10,7 +10,7 @@ import { generateSkeleton } from "./skeleton.js";
+ import ctrlNavigationPane from "./sidebar_files.js";
+ import ctrlTagPane from "./sidebar_tags.js";
+ 
+-export default async function ctrlSidebar(render, {}) {
++export default async function ctrlSidebar(render, { path }) {
+     if (new URL(location.toString()).searchParams.get("nav") === "false") return;
+     else if (window.self !== window.top) return;
+     else if (document.body.clientWidth < 850) return;
+@@ -32,7 +32,7 @@ export default async function ctrlSidebar(render, {}) {
+     withInstantLoad($sidebar);
+     withResize($sidebar);
+ 
+-    const path = getCurrentPath("(/view/|/files/)");
++    path ??= getCurrentPath("(/view/|/files/)");
+ 
+     // fature: file navigation pane
+     const $files = qs($sidebar, `[data-bind="your-files"]`);
+diff --git a/public/assets/pages/ctrl_filespage.js b/public/assets/pages/ctrl_filespage.js
+index bd7e2d553cf03bb591e31433759ede10a056b547..8b06ec7d8fc85b0b07f9e8c2702c723975ddf0d6 100644
+--- a/public/assets/pages/ctrl_filespage.js
++++ b/public/assets/pages/ctrl_filespage.js
+@@ -15,9 +15,11 @@ import componentWatch from "./filespage/ctrl_watch.js";
+ import { init as initState } from "./filespage/state_config.js";
+ import { init as initThing } from "./filespage/thing.js";
+ 
++import { addShortcuts, describeLibrary, renderLibrary, init as initLibrary } from "./filespage/library.js";
+ import "../components/breadcrumb.js";
+ 
+ export default WithShell(function(render) {
++    if (describeLibrary()) return renderLibrary(render);
+     if (new RegExp("/$").test(location.pathname) === false) {
+         navigate(location.pathname + "/");
+         return;
+@@ -39,6 +41,8 @@ export default WithShell(function(render) {
+     // feature2: render the menubar
+     componentSubmenu(createRender(qs($page, "[is=\"component_submenu\"]")));
+ 
++    addShortcuts($page);
++
+     // feature3: render the creation menu
+     componentNewItem(createRender(qs($page, "[is=\"component_newitem\"]")));
+ 
+@@ -60,13 +64,13 @@ export default WithShell(function(render) {
+     };
+     document.body.prepend($skip);
+     onDestroy(() => $skip.remove());
+-});
++}, describeLibrary);
+ 
+ export function init() {
+     return Promise.all([
+         loadCSS(import.meta.url, "ctrl_filespage.css"),
+         initShell(), initFilesystem(),
+         initSubmenu(), initNewItem(), initUpload(),
+-        initState(), initThing(),
++        initState(), initThing(), initLibrary(),
+     ]);
+ }
+diff --git a/public/assets/pages/ctrl_viewerpage.js b/public/assets/pages/ctrl_viewerpage.js
+index 307efb918f8c6c7952de8292b37992fe4bf442b8..2b07dd3332b26c4d493947c16d8b45df05df2ae3 100644
+--- a/public/assets/pages/ctrl_viewerpage.js
++++ b/public/assets/pages/ctrl_viewerpage.js
+@@ -20,6 +20,8 @@ function loadModule(appName) {
+     switch (appName) {
+     case "editor":
+         return import("./viewerpage/application_editor.js");
++    case "office":
++        return import("./viewerpage/application_office.js");
+     case "pdf":
+         return import("./viewerpage/application_pdf.js");
+     case "image":
+@@ -30,6 +32,8 @@ function loadModule(appName) {
+         return import("./viewerpage/application_form.js");
+     case "audio":
+         return import("./viewerpage/application_audio.js");
++    case "movie":
++        return import("./viewerpage/application_movie.js");
+     case "video":
+         return import("./viewerpage/application_video.js");
+     case "ebook":
+diff --git a/public/assets/pages/filespage/ctrl_filesystem.js b/public/assets/pages/filespage/ctrl_filesystem.js
+index 4da434d8efb6cce277a0f779489443178ead14d5..34ef3f671b7e5cc3cd479cae9f2a65af61448e5b 100644
+--- a/public/assets/pages/filespage/ctrl_filesystem.js
++++ b/public/assets/pages/filespage/ctrl_filesystem.js
+@@ -438,7 +438,7 @@ export function createLink(file, currentPath) {
+     };
+ }
+ 
+-function gridSize(size, windowSize) {
++export function gridSize(size, windowSize) {
+     const DESIRED_FILE_WIDTH_ON_LARGE_SCREEN = 210;
+     if (windowSize > 1100) return Math.max(
+         4,
+diff --git a/public/assets/pages/filespage/ctrl_submenu.js b/public/assets/pages/filespage/ctrl_submenu.js
+index c91c7863c6a7c4c15d130abc10793c9809304692..989ecde31e33a53c688f67f1d2146f51fc4253f0 100644
+--- a/public/assets/pages/filespage/ctrl_submenu.js
++++ b/public/assets/pages/filespage/ctrl_submenu.js
+@@ -201,7 +201,7 @@ function componentLeft(render, { $scroll, getSelectionLength$ }) {
+     ));
+ }
+ 
+-function componentRight(render, { getSelectionLength$ }) {
++export function toolbarIcons() {
+     const ICONS = {
+         LIST_VIEW: "PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA1MTIgNTEyIj4KICA8cGF0aCBzdHlsZT0iZmlsbDojNjI2NDY5O2ZpbGwtb3BhY2l0eToxIiBkPSJtIDEzMy4zMzMsNTYgdiA2NCBjIDAsMTMuMjU1IC0xMC43NDUsMjQgLTI0LDI0IEggMjQgQyAxMC43NDUsMTQ0IDAsMTMzLjI1NSAwLDEyMCBWIDU2IEMgMCw0Mi43NDUgMTAuNzQ1LDMyIDI0LDMyIGggODUuMzMzIGMgMTMuMjU1LDAgMjQsMTAuNzQ1IDI0LDI0IHogbSAzNzkuMzM0LDIzMiB2IC02NCBjIDAsLTEzLjI1NSAtMTAuNzQ1LC0yNCAtMjQsLTI0IEggMjEzLjMzMyBjIC0xMy4yNTUsMCAtMjQsMTAuNzQ1IC0yNCwyNCB2IDY0IGMgMCwxMy4yNTUgMTAuNzQ1LDI0IDI0LDI0IGggMjc1LjMzMyBjIDEzLjI1NiwwIDI0LjAwMSwtMTAuNzQ1IDI0LjAwMSwtMjQgeiBtIDAsLTE2OCBWIDU2IGMgMCwtMTMuMjU1IC0xMC43NDUsLTI0IC0yNCwtMjQgSCAyMTMuMzMzIGMgLTEzLjI1NSwwIC0yNCwxMC43NDUgLTI0LDI0IHYgNjQgYyAwLDEzLjI1NSAxMC43NDUsMjQgMjQsMjQgaCAyNzUuMzMzIGMgMTMuMjU2LDAgMjQuMDAxLC0xMC43NDUgMjQuMDAxLC0yNCB6IE0gMTA5LjMzMywyMDAgSCAyNCBDIDEwLjc0NSwyMDAgMCwyMTAuNzQ1IDAsMjI0IHYgNjQgYyAwLDEzLjI1NSAxMC43NDUsMjQgMjQsMjQgaCA4NS4zMzMgYyAxMy4yNTUsMCAyNCwtMTAuNzQ1IDI0LC0yNCB2IC02NCBjIDAsLTEzLjI1NSAtMTAuNzQ1LC0yNCAtMjQsLTI0IHogTSAwLDM5MiB2IDY0IGMgMCwxMy4yNTUgMTAuNzQ1LDI0IDI0LDI0IGggODUuMzMzIGMgMTMuMjU1LDAgMjQsLTEwLjc0NSAyNCwtMjQgdiAtNjQgYyAwLC0xMy4yNTUgLTEwLjc0NSwtMjQgLTI0LC0yNCBIIDI0IEMgMTAuNzQ1LDM2OCAwLDM3OC43NDUgMCwzOTIgWiBtIDE4OS4zMzMsMCB2IDY0IGMgMCwxMy4yNTUgMTAuNzQ1LDI0IDI0LDI0IGggMjc1LjMzMyBjIDEzLjI1NSwwIDI0LC0xMC43NDUgMjQsLTI0IHYgLTY0IGMgMCwtMTMuMjU1IC0xMC43NDUsLTI0IC0yNCwtMjQgSCAyMTMuMzMzIGMgLTEzLjI1NSwwIC0yNCwxMC43NDUgLTI0LDI0IHoiIC8+Cjwvc3ZnPgo=",
+         GRID_VIEW: "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiIHN0YW5kYWxvbmU9Im5vIj8+CjxzdmcgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIiB2aWV3Qm94PSIwIDAgNDQgNDQiPgogIDxwYXRoIGZpbGw9IiM2MjY0NjkiIGQ9Ik0gMTgsNCBIIDYgQyA0LjksNCA0LDQuOSA0LDYgdiAxMiBjIDAsMS4xIDAuOSwyIDIsMiBoIDEyIGMgMS4xLDAgMiwtMC45IDIsLTIgViA2IEMgMjAsNC45IDE5LjEsNCAxOCw0IFoiIC8+CiAgPHBhdGggZmlsbD0iIzYyNjQ2OSIgZD0iTSAzOCw0IEggMjYgYyAtMS4xLDAgLTIsMC45IC0yLDIgdiAxMiBjIDAsMS4xIDAuOSwyIDIsMiBoIDEyIGMgMS4xLDAgMiwtMC45IDIsLTIgViA2IEMgNDAsNC45IDM5LjEsNCAzOCw0IFoiIC8+CiAgPHBhdGggZmlsbD0iIzYyNjQ2OSIgZD0iTSAxOCwyNCBIIDYgYyAtMS4xLDAgLTIsMC45IC0yLDIgdiAxMiBjIDAsMS4xIDAuOSwyIDIsMiBoIDEyIGMgMS4xLDAgMiwtMC45IDIsLTIgViAyNiBjIDAsLTEuMSAtMC45LC0yIC0yLC0yIHoiIC8+CiAgPHBhdGggZmlsbD0iIzYyNjQ2OSIgZD0iTSAzOCwyNCBIIDI2IGMgLTEuMSwwIC0yLDAuOSAtMiwyIHYgMTIgYyAwLDEuMSAwLjksMiAyLDIgaCAxMiBjIDEuMSwwIDIsLTAuOSAyLC0yIFYgMjYgYyAwLC0xLjEgLTAuOSwtMiAtMiwtMiB6IiAvPgo8L3N2Zz4K",
+@@ -213,6 +213,11 @@ function componentRight(render, { getSelectionLength$ }) {
+         CHECK: "PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA1MTIgNTEyIj4KICA8cGF0aCBzdHlsZT0iZmlsbDojOTA5MDkwO2ZpbGwtb3BhY2l0eToxIiBkPSJNMTczLjg5OCA0MzkuNDA0bC0xNjYuNC0xNjYuNGMtOS45OTctOS45OTctOS45OTctMjYuMjA2IDAtMzYuMjA0bDM2LjIwMy0zNi4yMDRjOS45OTctOS45OTggMjYuMjA3LTkuOTk4IDM2LjIwNCAwTDE5MiAzMTIuNjkgNDMyLjA5NSA3Mi41OTZjOS45OTctOS45OTcgMjYuMjA3LTkuOTk3IDM2LjIwNCAwbDM2LjIwMyAzNi4yMDRjOS45OTcgOS45OTcgOS45OTcgMjYuMjA2IDAgMzYuMjA0bC0yOTQuNCAyOTQuNDAxYy05Ljk5OCA5Ljk5Ny0yNi4yMDcgOS45OTctMzYuMjA0LS4wMDF6IiAvPgo8L3N2Zz4K",
+     };
+ 
++    return ICONS;
++}
++
++function componentRight(render, { getSelectionLength$ }) {
++    const ICONS = toolbarIcons();
+     const escape$ = rxjs.fromEvent(window, "keydown").pipe(
+         rxjs.filter((event) => event.keyCode === 27),
+         rxjs.share(),
+diff --git a/public/assets/pages/filespage/thing.css b/public/assets/pages/filespage/thing.css
+index 5b7a2b39b3131cdaba4fb6715fbc18d7c5a3e784..6247882c28e82c78f6667888cca71efcccabd1f4 100644
+--- a/public/assets/pages/filespage/thing.css
++++ b/public/assets/pages/filespage/thing.css
+@@ -257,6 +257,21 @@
+ .list > .component_thing.view-grid .component_datetime {
+     display: none;
+ }
++.list > .component_thing.view-grid.video-thumbnail::after {
++    content: "▶";
++    position: absolute;
++    bottom: 8px;
++    right: 8px;
++    z-index: 1;
++    pointer-events: none;
++    color: white;
++    background: rgba(0, 0, 0, .65);
++    border-radius: 50%;
++    font-size: 12px;
++    text-align: center;
++    line-height: 26px;
++    width: 26px;
++}
+ .list > .component_thing.view-grid img.thumbnail {
+     transition: 0.2s ease-out transform;
+ }
+diff --git a/public/assets/pages/filespage/thing.js b/public/assets/pages/filespage/thing.js
+index 04d3afb2106981586ae49d2d33ae0bb6fd66dd92..4da73bb8ca84f02aa3fe79d90daf4311092e61b8 100644
+--- a/public/assets/pages/filespage/thing.js
++++ b/public/assets/pages/filespage/thing.js
+@@ -72,6 +72,7 @@ export function createThing({
+     search = "",
+     n = 0,
+     permissions = {},
++    readOnly = false,
+ }) {
+     const [, ext] = formatFile(name);
+     const mime = TYPES.MIME[ext.toLowerCase()];
+@@ -113,6 +114,17 @@ export function createThing({
+         $img.parentElement.appendChild($placeholder);
+ 
+         $img.src = "api/files/cat?path=" + encodeURIComponent(path) + "&thumbnail=true" + location.search.replace("?", "&");
++        if (mime.startsWith("video/")) {
++            $thing.classList.add("video-thumbnail");
++            $img.onerror = () => {
++                $img.onload = $img.onerror = null;
++                $img.loaded = true;
++                $placeholder.remove();
++                $extension.style.display = "";
++                $img.classList.remove("thumbnail");
++                $img.src = IMAGE.FILE;
++            };
++        }
+         $img.loaded = false;
+         const t = new Date().getTime();
+         $img.onload = async() => {
+@@ -156,6 +168,19 @@ export function createThing({
+         return $thing;
+     }
+ 
++    // Let the browser open the viewer without the SPA navigating away from the list.
++    if (type === "file") {
++        $link.removeAttribute("data-link");
++        $link.target = "_blank";
++        $link.rel = "noopener";
++    }
++    // Indexed results are never part of the writable folder selection.
++    if (readOnly) {
++        $thing.classList.add("not-selected");
++        $thing.setAttribute("data-selectable", "false");
++        $checkbox.remove();
++        return $thing;
++    }
+     const checked = isSelected(n);
+     if (permissions && permissions.can_move !== false) $thing.setAttribute("draggable", "true");
+     $thing.classList.add(checked ? "selected" : "not-selected");
+diff --git a/public/assets/pages/viewerpage/mimetype.js b/public/assets/pages/viewerpage/mimetype.js
+index 0adb09340463174b5676a609a063a81b4986e6a9..e9f10aa94712f4cd30c90998cfae619aae511cca 100644
+--- a/public/assets/pages/viewerpage/mimetype.js
++++ b/public/assets/pages/viewerpage/mimetype.js
+@@ -14,6 +14,12 @@ export function opener(file = "", mimes) {
+     const p = getPlugin(mime);
+     if (p) return [p[0], { mime, ...p[1] }];
+ 
++    if (["application/word", "application/msword", "application/rtf", "application/excel",
++        "application/vnd.ms-excel", "application/powerpoint", "application/vnd.ms-powerpoint",
++        "application/vnd.oasis.opendocument.text", "application/vnd.oasis.opendocument.spreadsheet",
++        "application/vnd.oasis.opendocument.presentation"].includes(mime)) {
++        return ["office", { mime }];
++    }
+     if (type === "text") {
+         return ["editor", { mime }];
+     } else if (mime === "application/pdf") {
+@@ -29,6 +35,8 @@ export function opener(file = "", mimes) {
+         return ["form", { mime }];
+     } else if (mime === "application/geo+json" || mime === "application/vnd.ogc.wms_xml" || mime === "application/vnd.shp") {
+         return ["map", { mime }];
++    } else if (["video/mp4", "video/quicktime", "video/x-m4v"].includes(mime)) {
++        return ["movie", { mime }];
+     } else if (type === "video" || mime === "application/ogg") {
+         return ["video", { mime }];
+     } else if (["application/epub+zip"].indexOf(mime) !== -1) {
+diff --git a/server/pkg/config/init.go b/server/pkg/config/init.go
+index 616b15f7520fc4f17982aa24f50b851e949336ab..f522f35ef323ca9029d17844881a56c38314d85a 100644
+--- a/server/pkg/config/init.go
++++ b/server/pkg/config/init.go
+@@ -1,8 +1,6 @@
+ package config
+ 
+ import (
+-	"os"
+-
+ 	"github.com/mickael-kerjean/filestash/server/pkg/env"
+ 	. "github.com/mickael-kerjean/filestash/server/pkg/utils"
+ )
+@@ -15,13 +13,3 @@ func InitSecretDerivate(secret string) {
+ 	env.SECRET_KEY_DERIVATE_FOR_HASH = Hash("HASH_"+env.SECRET_KEY, len(env.SECRET_KEY))
+ 	env.SECRET_KEY_DERIVATE_FOR_SIGNATURE = Hash("SGN_"+env.SECRET_KEY, len(env.SECRET_KEY))
+ }
+-
+-func init() {
+-	os.MkdirAll(GetAbsolutePath(env.LOG_PATH), os.ModePerm)
+-	os.MkdirAll(GetAbsolutePath(env.PLUGIN_PATH), os.ModePerm)
+-	os.MkdirAll(GetAbsolutePath(env.DB_PATH), os.ModePerm)
+-	os.MkdirAll(GetAbsolutePath(env.CERT_PATH), os.ModePerm)
+-	os.MkdirAll(GetAbsolutePath(env.FTS_PATH), os.ModePerm)
+-	os.RemoveAll(GetAbsolutePath(env.TMP_PATH))
+-	os.MkdirAll(GetAbsolutePath(env.TMP_PATH), os.ModePerm)
+-}
+diff --git a/server/pkg/files/handler_cat.go b/server/pkg/files/handler_cat.go
+index d8c2a3a6cec5a60f752d0639ee421f7393906270..fb3a13b41a74b90bbefdbd086a0e605946bdc225 100644
+--- a/server/pkg/files/handler_cat.go
++++ b/server/pkg/files/handler_cat.go
+@@ -72,6 +72,11 @@ func FileCat(ctx *App, res http.ResponseWriter, req *http.Request) {
+ 		}
+ 	}
+ 
++	// Never read a preview from the byte range cache or write it under the original path.
++	if query.Get("thumbnail") == "true" || query.Get("size") != "" || query.Get("preview") == "clip" {
++		isRangeRequest = false
++	}
++
+ 	// use our cache if necessary (range request) when possible
+ 	var mtime string
+ 	if isRangeRequest {
+@@ -115,14 +120,6 @@ func FileCat(ctx *App, res http.ResponseWriter, req *http.Request) {
+ 	thumb := query.Get("thumbnail")
+ 	if thumb == "true" {
+ 		fileMutation = true
+-		if finfo, err := ctx.Backend.Stat(path); err == nil && finfo.ModTime().Unix() > 0 {
+-			lm := finfo.ModTime().UTC().Format(http.TimeFormat)
+-			if lm == req.Header.Get("If-Modified-Since") {
+-				res.WriteHeader(http.StatusNotModified)
+-				return
+-			}
+-			header.Set("Last-Modified", lm)
+-		}
+ 		for plgMType, plgHandler := range Hooks.Get.Thumbnailer() {
+ 			if plgMType != mType {
+ 				continue
+@@ -135,6 +132,12 @@ func FileCat(ctx *App, res http.ResponseWriter, req *http.Request) {
+ 				SendErrorResult(res, err)
+ 				return
+ 			}
++			// Compare the authorized preview, not a second-resolution Last-Modified.
++			if tag := header.Get("ETag"); tag != "" && tag == req.Header.Get("If-None-Match") {
++				file.Close()
++				res.WriteHeader(http.StatusNotModified)
++				return
++			}
+ 			break
+ 		}
+ 	}
+@@ -220,7 +223,11 @@ func FileCat(ctx *App, res http.ResponseWriter, req *http.Request) {
+ 	if fname := query.Get("name"); fname != "" {
+ 		header.Set("Content-Disposition", "attachment; filename=\""+fname+"\"")
+ 	}
+-	header.Set("Accept-Ranges", "bytes")
++	if fileMutation {
++		header.Set("Accept-Ranges", "none")
++	} else {
++		header.Set("Accept-Ranges", "bytes")
++	}
+ 	header.Set("Vary", "Accept")
+ 
+ 	if req.Method == http.MethodHead {
+diff --git a/server/pkg/frontend/static.go b/server/pkg/frontend/static.go
+index 8aba205f96cbd457b6b7fd4b93726915d6218b65..c8c390d0d702f8c787e695d942d50e425cb19bc9 100644
+--- a/server/pkg/frontend/static.go
++++ b/server/pkg/frontend/static.go
+@@ -76,7 +76,7 @@ func ServeFrontofficeHandler(ctx *App, res http.ResponseWriter, req *http.Reques
+ 	url := TrimBase(req.URL.Path)
+ 	if url != "/" && strings.HasPrefix(url, "/s/") == false &&
+ 		strings.HasPrefix(url, "/view/") == false && strings.HasPrefix(url, "/files/") == false &&
+-		url != "/login" && url != "/logout" && strings.HasPrefix(url, "/tags") == false {
++		url != "/library" && url != "/login" && url != "/logout" && strings.HasPrefix(url, "/tags") == false {
+ 		NotFoundHandler(ctx, res, req)
+ 		return
+ 	}
+@@ -362,6 +362,8 @@ var preload = [][]string{
+ 	{
+ 		"/assets/" + BUILD_REF + "/pages/ctrl_filespage.js",
+ 		"/assets/" + BUILD_REF + "/pages/ctrl_filespage.css",
++		"/assets/" + BUILD_REF + "/pages/filespage/library.js",
++		"/assets/" + BUILD_REF + "/pages/filespage/library.css",
+ 		"/assets/" + BUILD_REF + "/pages/filespage/model_acl.js",
+ 		"/assets/" + BUILD_REF + "/pages/filespage/ctrl_filesystem.js",
+ 		"/assets/" + BUILD_REF + "/pages/filespage/ctrl_filesystem.css",
+diff --git a/server/pkg/session/handler_auth_idp.go b/server/pkg/session/handler_auth_idp.go
+index f9528669226ef0b9139eded17bea0c784ed8be0a..c5b3986f9a90aa2a14998aaeadc19b11d9ed421f 100644
+--- a/server/pkg/session/handler_auth_idp.go
++++ b/server/pkg/session/handler_auth_idp.go
+@@ -229,6 +229,14 @@ func SessionAuthMiddleware(ctx *App, res http.ResponseWriter, req *http.Request)
+ 		}).String()
+ 	}(templateBind["next"], templateBind["nav"])
+ 
++	finishAuth(ctx, res, req, label, templateBind, pluginCallback, redirectURI)
++}
++
++// Both the OIDC callback and the device grant use the same backend and session cookie.
++// The device grant supplies a fixed label, no URL state and no redirect.
++func finishAuth(ctx *App, res http.ResponseWriter, req *http.Request, label string, templateBind, pluginCallback map[string]string, redirectURI string) {
++	const SSOCookieName = "ssoref"
++	var err error
+ 	// Step3: create a backend connection object
+ 	session, err := func(tb map[string]string) (map[string]string, error) {
+ 		globalMapping := map[string]map[string]interface{}{}
+@@ -305,9 +313,13 @@ func SessionAuthMiddleware(ctx *App, res http.ResponseWriter, req *http.Request)
+ 		MaxAge: -1,
+ 		Path:   COOKIE_PATH,
+ 	}, cookie.WithRules(req)))
+-	if Config.Get("features.protection.iframe").String() != "" {
++	if redirectURI != "" && Config.Get("features.protection.iframe").String() != "" {
+ 		redirectURI += "#bearer=" + obfuscate
+ 	}
+ 	Log.Info("[auth] status=success user=%s backend=%s::%s ip=%s", username(session), session["type"], backendID(session), ip(req))
++	if redirectURI == "" {
++		res.WriteHeader(http.StatusNoContent)
++		return
++	}
+ 	http.Redirect(res, req, redirectURI, http.StatusSeeOther)
+ }
+diff --git a/server/pkg/token/propagation.go b/server/pkg/token/propagation.go
+index 7d91cd4e7b7da49585f30896cc333d349054ab66..85dd4ce2f93ff9382ba8208ef5c31fd35c96f2e1 100644
+--- a/server/pkg/token/propagation.go
++++ b/server/pkg/token/propagation.go
+@@ -55,6 +55,7 @@ func Inject(res http.ResponseWriter, req *http.Request, token string) {
+ 			Value:  token[index*COOKIE_MAX_SIZE : end],
+ 			MaxAge: 60 * Config.Get("general.cookie_timeout").Int(),
+ 			Path:   COOKIE_PATH,
++			Secure: Config.Get("general.force_ssl").Bool(),
+ 		}, cookie.WithRules(req)))
+ 		if end == len(token) {
+ 			break
+@@ -76,6 +77,7 @@ func Clear(res http.ResponseWriter, req *http.Request) {
+ 			Value:  "",
+ 			MaxAge: -1,
+ 			Path:   COOKIE_PATH,
++			Secure: Config.Get("general.force_ssl").Bool(),
+ 		}, cookie.WithRules(req)))
+ 		index++
+ 	}
+diff --git a/server/pkg/utils/path.go b/server/pkg/utils/path.go
+index f5d0747c49a184055c759ed1d674267079587c35..bbd124b61a6276874662dae687d4a7a91324a606 100644
+--- a/server/pkg/utils/path.go
++++ b/server/pkg/utils/path.go
+@@ -21,7 +21,7 @@ func GetCurrentDir() string {
+ 
+ func GetAbsolutePath(base string, opts ...string) string {
+ 	fullPath := base
+-	if strings.HasPrefix(base, "/") == false { // relative filepath are relative to the binary
++	if !filepath.IsAbs(base) { // relative filepath are relative to the binary
+ 		fullPath = filepath.Join(GetCurrentDir(), base)
+ 	}
+ 	if len(opts) == 0 {
+diff --git a/server/plugin/index.go b/server/plugin/index.go
+index 4ba2a75272f54615451e72eaf365b7120eeddd3d..7a1f13def3cb4f937f4e5be2db00f42b3454090b 100644
+--- a/server/plugin/index.go
++++ b/server/plugin/index.go
+@@ -2,47 +2,15 @@ package plugin
+ 
+ import (
+ 	. "github.com/mickael-kerjean/filestash/server/common"
+-	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_authenticate_htpasswd"
+-	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_authenticate_ldap"
+-	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_authenticate_local"
+-	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_authenticate_passthrough"
+-	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_authenticate_wordpress"
+-	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_backend_artifactory"
+-	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_backend_backblaze"
+-	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_backend_dav"
+-	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_backend_dropbox"
+-	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_backend_ftp"
+-	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_backend_gdrive"
+-	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_backend_git"
+-	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_backend_ldap"
++	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_authenticate_openid"
+ 	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_backend_local"
+-	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_backend_mysql"
+-	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_backend_nfs"
+-	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_backend_nop"
+-	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_backend_perkeep"
+-	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_backend_psql"
+-	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_backend_s3"
+-	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_backend_samba"
+-	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_backend_sftp"
+-	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_backend_storj"
+-	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_backend_tmp"
+-	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_backend_url"
+-	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_backend_webdav"
+ 	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_editor_codemirror"
+-	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_editor_wopi"
+-	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_handler_console"
+-	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_handler_mcp"
+-	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_handler_site"
+-	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_image_ascii"
+-	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_image_c"
+ 	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_license"
+ 	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_metadata_sqlite"
++	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_preview"
+ 	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_search_stateless"
+-	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_security_scanner"
+ 	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_security_svg"
+ 	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_starter_http"
+-	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_video_transcoder"
+-	_ "github.com/mickael-kerjean/filestash/server/plugin/plg_widget_console"
+ )
+ 
+ func init() {
+diff --git a/server/plugin/plg_backend_local/index.go b/server/plugin/plg_backend_local/index.go
+index 16e47ef642cfe30777b263893761b40a4b61b53f..8656663a8b43b8480a3ae259e5946443f49a90b9 100644
+--- a/server/plugin/plg_backend_local/index.go
++++ b/server/plugin/plg_backend_local/index.go
+@@ -1,140 +1,144 @@
++// Filestash Windows adaptation, December 2026. AGPL-3.0.
++// The local login can address one directory only. All I/O goes through os.Root.
+ package plg_backend_local
+ 
+ import (
+ 	"io"
++	"io/fs"
+ 	"os"
+-	"os/user"
+-	"runtime"
++	"path/filepath"
++	"strings"
+ 
+ 	. "github.com/mickael-kerjean/filestash/server/common"
+-
+ 	"golang.org/x/crypto/bcrypt"
+ )
+ 
+-func init() {
+-	Backend.Register("local", &Local{os.Getenv("LOCAL_BACKEND_SECRET")})
+-}
+-
+ type Local struct {
+-	secret string
++	root *os.Root
++	hash []byte
+ }
+ 
+-func (this Local) Init(params map[string]string, app *App) (IBackend, error) {
+-	if this.secret != "" && params["password"] == this.secret {
+-		return &Local{}, nil
+-	} else if err := bcrypt.CompareHashAndPassword(
+-		[]byte(Config.Get("auth.admin").String()),
+-		[]byte(params["password"]),
+-	); err == nil {
+-		return &Local{}, nil
+-	}
+-	return nil, ErrAuthenticationFailed
+-}
+-
+-func (this Local) LoginForm() Form {
+-	return Form{
+-		Elmnts: []FormElement{
+-			{
+-				Name:  "type",
+-				Type:  "hidden",
+-				Value: "local",
+-			},
+-			{
+-				Name:        "password",
+-				Type:        "password",
+-				Placeholder: "Admin Password",
+-			},
+-			{
+-				Name:        "path",
+-				Type:        "text",
+-				Placeholder: "Path",
+-			},
+-		},
++func Register(folder string, hash []byte) error {
++	if _, err := bcrypt.Cost(hash); err != nil {
++		return err
+ 	}
+-}
+-
+-func (this Local) Home() (string, error) {
+-	if home, err := os.UserHomeDir(); err == nil {
+-		return ensurePath(home), nil
++	fi, err := os.Lstat(folder)
++	if err != nil {
++		return err
+ 	}
+-	if currentUser, err := user.Current(); err == nil && currentUser.HomeDir != "" {
+-		return ensurePath(currentUser.HomeDir), nil
++	if !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
++		return os.ErrInvalid
++	}
++	root, err := os.OpenRoot(folder)
++	if err != nil {
++		return err
+ 	}
+-	return "/", nil
++	Backend.Register("local", &Local{root, hash})
++	return nil
+ }
+ 
+-func ensurePath(path string) string {
+-	if _, err := os.Stat(path); err != nil {
+-		return "/"
++func (l Local) Init(params map[string]string, app *App) (IBackend, error) {
++	if l.root == nil || bcrypt.CompareHashAndPassword(l.hash, []byte(params["password"])) != nil {
++		return nil, ErrAuthenticationFailed
+ 	}
+-	return fromOSPath(path)
++	return &l, nil
+ }
++func (Local) LoginForm() Form {
++	return Form{Elmnts: []FormElement{
++		{Name: "type", Type: "hidden", Value: "local"},
++		{Name: "password", Type: "password", Placeholder: "Password"},
++	}}
++}
++func (Local) Home() (string, error) { return "/", nil }
++func (l Local) DuplicateRoot() *os.Root { return l.root }
+ 
+-func (this Local) Ls(path string) ([]os.FileInfo, error) {
+-	if path == "/" && runtime.GOOS == "windows" {
+-		return listDrives()
++// Only Ls and Stat accept the root itself.
++func name(p string, allowRoot bool) (string, error) {
++	if p == "/" && allowRoot {
++		return ".", nil
++	}
++	rel := strings.TrimSuffix(strings.TrimPrefix(p, "/"), "/")
++	if !strings.HasPrefix(p, "/") || rel == "." || !fs.ValidPath(rel) || strings.ContainsAny(rel, "\\:\x00") {
++		return "", os.ErrInvalid
+ 	}
+-	f, err := SafeOsOpenFile(osPath(path), os.O_RDONLY, os.ModePerm)
++	return filepath.Localize(rel)
++}
++func (l Local) Ls(p string) ([]os.FileInfo, error) {
++	n, err := name(p, true)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	files, err := f.Readdir(-1)
++	f, err := l.root.Open(n)
+ 	if err != nil {
+-		f.Close()
+ 		return nil, err
+ 	}
+-	out := files[:0]
+-	for _, file := range files {
+-		if file.Mode().IsRegular() || file.IsDir() {
+-			out = append(out, file)
+-		}
+-	}
+-	return out, f.Close()
+-}
+-
+-func (this Local) Stat(path string) (os.FileInfo, error) {
+-	f, err := SafeOsOpenFile(osPath(path), os.O_RDONLY, os.ModePerm)
++	defer f.Close()
++	entries, err := f.Readdir(-1)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	finfo, err := f.Stat()
++	out := entries[:0]
++	for _, e := range entries {
++		if e.IsDir() || e.Mode().IsRegular() {
++			out = append(out, e)
++		}
++	}
++	return out, nil
++}
++func (l Local) Stat(p string) (os.FileInfo, error) {
++	n, err := name(p, true)
+ 	if err != nil {
+-		f.Close()
+ 		return nil, err
+ 	}
+-	return finfo, f.Close()
++	return l.root.Stat(n)
+ }
+-
+-func (this Local) Cat(path string) (io.ReadCloser, error) {
+-	f, err := SafeOsOpenFile(osPath(path), os.O_RDONLY, os.ModePerm)
++func (l Local) Cat(p string) (io.ReadCloser, error) {
++	n, err := name(p, false)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	fs, err := f.Stat()
++	f, err := l.root.Open(n)
+ 	if err != nil {
+-		f.Close()
+ 		return nil, err
+-	} else if fs.IsDir() {
++	}
++	st, err := f.Stat()
++	if err != nil || !st.Mode().IsRegular() {
+ 		f.Close()
+-		return nil, ErrNotFound
++		return nil, os.ErrInvalid
+ 	}
+-	return NewDirect(f, fs), nil
++	return f, nil
+ }
+-
+-func (this Local) Mkdir(path string) error {
+-	return SafeOsMkdir(osPath(path), 0755)
++func (l Local) Mkdir(p string) error {
++	n, err := name(p, false)
++	if err != nil {
++		return err
++	}
++	return l.root.Mkdir(n, 0750)
+ }
+-
+-func (this Local) Rm(path string) error {
+-	return SafeOsRemoveAll(osPath(path))
++func (l Local) Rm(p string) error {
++	n, err := name(p, false)
++	if err != nil {
++		return err
++	}
++	return l.root.RemoveAll(n)
+ }
+-
+-func (this Local) Mv(from, to string) error {
+-	return SafeOsRename(osPath(from), osPath(to))
++func (l Local) Mv(a, b string) error {
++	from, err := name(a, false)
++	if err != nil {
++		return err
++	}
++	to, err := name(b, false)
++	if err != nil {
++		return err
++	}
++	return l.root.Rename(from, to)
+ }
+-
+-func (this Local) Save(path string, content io.Reader) error {
+-	f, err := SafeOsOpenFile(osPath(path), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0664)
++func (l Local) Save(p string, content io.Reader) error {
++	n, err := name(p, false)
++	if err != nil {
++		return err
++	}
++	f, err := l.root.OpenFile(n, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0640)
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -144,14 +148,13 @@ func (this Local) Save(path string, content io.Reader) error {
+ 	}
+ 	return f.Close()
+ }
+-
+-func (this Local) Touch(path string) error {
+-	f, err := SafeOsOpenFile(osPath(path), os.O_WRONLY|os.O_CREATE, os.ModePerm)
++func (l Local) Touch(p string) error {
++	n, err := name(p, false)
+ 	if err != nil {
+ 		return err
+ 	}
+-	if _, err = f.Write([]byte("")); err != nil {
+-		f.Close()
++	f, err := l.root.OpenFile(n, os.O_WRONLY|os.O_CREATE, 0640)
++	if err != nil {
+ 		return err
+ 	}
+ 	return f.Close()
+diff --git a/server/plugin/plg_starter_http/index.go b/server/plugin/plg_starter_http/index.go
+index 499ca19fc6dc02b020cc2daa972be22d66ef513b..989c7f624694faeea914fc112194d927a8f42c83 100644
+--- a/server/plugin/plg_starter_http/index.go
++++ b/server/plugin/plg_starter_http/index.go
+@@ -19,13 +19,13 @@ func Start(ctx context.Context, r *mux.Router) {
+ 	Log.Info("[http] starting ...")
+ 	port := Config.Get("general.port").Int()
+ 	srv := &http.Server{
+-		Addr:    fmt.Sprintf(":%d", port),
++		Addr:    fmt.Sprintf("127.0.0.1:%d", port),
+ 		Handler: r,
+ 	}
+ 	go func() {
+ 		ensureAppHasBooted(
+ 			fmt.Sprintf("http://127.0.0.1:%d%s", port, WithBase("/about")),
+-			fmt.Sprintf("[http] listening on :%d", port),
++			fmt.Sprintf("[http] listening on 127.0.0.1:%d", port),
+ 		)
+ 		<-ctx.Done()
+ 		srv.Shutdown(context.Background())
+diff --git a/server/routes.go b/server/routes.go
+index 95e346d432309220194ce5baabd0c84f3c5cb62c..5755bece9605253350fd67136a3d7bbacd74bbcc 100644
+--- a/server/routes.go
++++ b/server/routes.go
+@@ -27,6 +27,12 @@ func Build(r *mux.Router) {
+ 		middlewares []Middleware
+ 	)
+ 
++	// FDrive changed its login and completion URLs in September 2026.
++	r.HandleFunc(WithBase("/login"), session.DevicePage).Methods("GET").MatcherFunc(session.DeviceWindow)
++	r.HandleFunc(WithBase("/mac"), session.DeviceVerification).Methods("GET")
++
++	go files.CheckLibrary()
++
+ 	// API for Session
+ 	router = r.PathPrefix(WithBase("/api/session")).Subrouter()
+ 	middlewares = []Middleware{ApiHeaders, SecureHeaders, SecureOrigin, SessionStart, PluginInjector}
+@@ -38,6 +44,8 @@ func Build(r *mux.Router) {
+ 	middlewares = []Middleware{ApiHeaders, SecureHeaders, SecureOrigin, PluginInjector}
+ 	router.HandleFunc("", NewMiddlewareChain(session.SessionLogout, middlewares)).Methods("DELETE")
+ 	middlewares = []Middleware{ApiHeaders, SecureHeaders, PluginInjector}
++	router.HandleFunc("/device/start", NewMiddlewareChain(session.DeviceStart, middlewares)).Methods("POST")
++	router.HandleFunc("/device/poll", NewMiddlewareChain(session.DevicePoll, middlewares)).Methods("POST")
+ 	router.HandleFunc("/auth/{service}", NewMiddlewareChain(session.SessionOAuthBackend, middlewares)).Methods("GET")
+ 	router.HandleFunc("/auth/", NewMiddlewareChain(session.SessionAuthMiddleware, middlewares)).Methods("GET", "POST")
+ 
+@@ -69,6 +77,8 @@ func Build(r *mux.Router) {
+ 	router.HandleFunc("/unzip", NewMiddlewareChain(files.FileExtract, middlewares)).Methods("POST")
+ 	router.HandleFunc("/cat", NewMiddlewareChain(files.FileSave, middlewares)).Methods("POST", "PATCH")
+ 	router.HandleFunc("/save", NewMiddlewareChain(files.FileSave, middlewares)).Methods("POST", "PATCH", "HEAD", "OPTIONS")
++	router.HandleFunc("/library", NewMiddlewareChain(files.FileLibrary, middlewares)).Methods("GET")
++	router.HandleFunc("/library/cleanup", NewMiddlewareChain(files.FileLibraryCleanup, middlewares)).Methods("GET", "POST")
+ 	router.HandleFunc("/ls", NewMiddlewareChain(files.FileLs, middlewares)).Methods("GET")
+ 	router.HandleFunc("/mv", NewMiddlewareChain(files.FileMv, middlewares)).Methods("POST")
+ 	router.HandleFunc("/rm", NewMiddlewareChain(files.FileRm, middlewares)).Methods("POST")

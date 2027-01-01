@@ -1,0 +1,129 @@
+package plg_preview
+
+import (
+	"bytes"
+	"context"
+	"image/jpeg"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+)
+
+func TestVideoLimits(t *testing.T) {
+	buf := limitedBuffer{limit: 3}
+	if _, err := buf.Write([]byte("1234")); err == nil || buf.buf.Len() != 0 {
+		t.Fatal("oversize output")
+	}
+	v := &videos{}
+	for _, path := range []string{"/a.mov", "/a.mp4&name=a.mp4", "/a.txt&preview=clip", "/a.mov&preview=clip&thumbnail=true"} {
+		r := io.NopCloser(bytes.NewReader(nil))
+		out, changed, err := v.clip(r, nil, nil, httptest.NewRequest("GET", "/api/files/cat?path="+path, nil))
+		if err != nil || changed || out != r {
+			t.Fatal("mutated download or non-video", path)
+		}
+	}
+}
+func TestMovie(t *testing.T) {
+	bin := os.Getenv("FILESTASH_TEST_FFMPEG")
+	if bin == "" {
+		t.Skip("set FILESTASH_TEST_FFMPEG to run the FFmpeg integration test")
+	}
+	bin, err := filepath.Abs(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := &videos{binary: bin, posters: make(chan struct{}, 1), clips: make(chan struct{}, 1)}
+	for _, tc := range []struct{ name, codec, duration string }{
+		{"bars.MP4", "libx264", "14"}, {"phone.MOV", "libx265", "2"}, {"tiny.mp4", "libx264", "0.1"}, {"editing.mov", "prores_ks", "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			name := filepath.Join(dir, tc.name)
+			args := []string{"-nostdin", "-v", "error", "-f", "lavfi", "-i", "smptebars=size=320x180:rate=10", "-t", tc.duration, "-threads", "2", "-an", "-c:v", tc.codec}
+			if tc.codec == "libx265" {
+				args = append(args, "-tag:v", "hvc1", "-x265-params", "pools=2:log-level=error")
+			}
+			if b, err := exec.Command(bin, append(args, name)...).CombinedOutput(); err != nil {
+				t.Fatalf("%v: %.240s", err, b)
+			}
+			if tc.name == "phone.MOV" {
+				dst := filepath.Join(dir, "vertical.mov")
+				if b, err := exec.Command(bin, "-v", "error", "-display_rotation", "90", "-i", name, "-c", "copy", dst).CombinedOutput(); err != nil {
+					t.Fatalf("%v: %.240s", err, b)
+				}
+				name = dst
+			}
+			original, err := os.ReadFile(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			get := func(clip bool) []byte {
+				f, err := os.Open(name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				q := "&thumbnail=true"
+				if clip {
+					q = "&preview=clip"
+				}
+				req := httptest.NewRequest("GET", "/api/files/cat?path=/"+tc.name+q, nil)
+				var w http.ResponseWriter = httptest.NewRecorder()
+				var out io.ReadCloser
+				if clip {
+					out, _, err = v.clip(f, nil, &w, req)
+				} else {
+					out, err = v.Generate(f, nil, &w, req)
+				}
+				if err != nil {
+					t.Fatal(q, err)
+				}
+				defer out.Close()
+				data, err := io.ReadAll(out)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if clip {
+					if w.Header().Get("Content-Type") != "video/mp4" || len(data) < 16 || string(data[4:8]) != "ftyp" {
+						t.Fatal("invalid clip")
+					}
+				} else {
+					cfg, err := jpeg.DecodeConfig(bytes.NewReader(data))
+					if err != nil || max(cfg.Width, cfg.Height) > 400 || (cfg.Height > cfg.Width) != (tc.name == "phone.MOV") {
+						t.Fatal("invalid thumbnail", cfg, err)
+					}
+				}
+				return data
+			}
+			a := get(false)
+			n := len(v.cache)
+			if !bytes.Equal(a, get(false)) || len(v.cache) != n {
+				t.Fatal("poster not reused")
+			}
+			clip := get(true)
+			if path := os.Getenv("FILESTASH_TEST_OUTPUT"); path != "" {
+				if err := os.WriteFile(filepath.Join(path, tc.name+".mp4"), clip, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			after, err := os.ReadFile(name)
+			if err != nil || !bytes.Equal(original, after) {
+				t.Fatal("changed original")
+			}
+			if err := os.WriteFile(name, []byte("malformed media"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			f, err := os.Open(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			if _, err = v.convert(context.Background(), f, false, false); err == nil {
+				t.Fatal("accepted invalid media")
+			}
+		})
+	}
+}

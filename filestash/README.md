@@ -1,6 +1,6 @@
 # Filestash integration
 
-Add **Feed** and **Duplicates** to the Filestash file manager. The browser uses the existing Filestash session. Only the server reads the indexer token. The feed and duplicate report have no delete or deduplication action.
+Add **Feed** and **Duplicates** to the Filestash file manager. The browser uses the existing Filestash session. Only the server reads the indexer token. The two profiles on this page have no duplicate cleanup action. For writable shared storage with OIDC, preview workers, confirmed duplicate deletion and optional [Immich View](../immich/README.md) controls, see the separate [Windows profile](windows/README.md). Apply only one profile to a fresh source tree.
 
 For a single-user library on this computer, build the **local-only** profile below. It binds HTTP to IPv4 loopback, supports one read-only Local backend and uses the embedded Filestash UI. It includes pure Go image previews on demand. It does not run a background thumbnail generator.
 

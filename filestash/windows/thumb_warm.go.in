@@ -1,0 +1,339 @@
+// Low-priority, incremental pre-generation from the local authenticated catalog.
+package plg_preview
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/mickael-kerjean/filestash/server/common"
+	"github.com/mickael-kerjean/filestash/server/pkg/files"
+)
+
+var foreground, lastRequest atomic.Int64
+
+type warmStats struct {
+	running, total, checked, ready, failed, generated, limited, indexErrors atomic.Int64
+}
+
+func writeThumbMetrics(w io.Writer) {
+	c := persistent.Load()
+	if c == nil {
+		fmt.Fprintln(w, "filestash_thumb_enabled 0")
+		return
+	}
+	c.mu.Lock()
+	used, n, budget := c.used, c.lru.Len(), c.budget
+	c.mu.Unlock()
+	s := &c.warm
+	fmt.Fprintf(w, "filestash_thumb_enabled 1\nfilestash_thumb_bytes %d\nfilestash_thumb_entries %d\n", used, n)
+	if budget == 0 {
+		fmt.Fprintln(w, "filestash_thumb_limit_pending 1")
+	} else {
+		fmt.Fprintf(w, "filestash_thumb_limit_pending 0\nfilestash_thumb_limit_bytes %d\n", budget)
+	}
+	fmt.Fprintf(w, "filestash_thumb_hits_total %d\nfilestash_thumb_writes_total %d\nfilestash_thumb_evictions_total %d\nfilestash_thumb_errors_total %d\n", c.hits.Load(), c.writes.Load(), c.evicted.Load(), c.errors.Load())
+	fmt.Fprintf(w, "filestash_thumb_warm_running %d\nfilestash_thumb_warm_eligible %d\nfilestash_thumb_warm_checked %d\nfilestash_thumb_warm_ready %d\nfilestash_thumb_warm_failed %d\n", s.running.Load(), s.total.Load(), s.checked.Load(), s.ready.Load(), s.failed.Load())
+	fmt.Fprintf(w, "filestash_thumb_warm_generated_total %d\nfilestash_thumb_warm_limited %d\nfilestash_thumb_index_errors_total %d\n", s.generated.Load(), s.limited.Load(), s.indexErrors.Load())
+}
+
+// Opt in only on a host with a separately provisioned, protected directory.
+// A missing SSD must never bring the file manager down.
+func startStore(v *videos) {
+	thumbnailVideo.Store(v)
+	cacheFolder := os.Getenv("FILESTASH_THUMBNAILS")
+	if cacheFolder == "" {
+		return
+	}
+	c, err := openStore(cacheFolder, 0)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "thumbnail store unavailable, using RAM only")
+		return
+	}
+	persistent.Store(c)
+	go func() {
+		w := warmer{store: c, video: v, source: os.Getenv("FILESTASH_ROOT"), queue: &files.CatalogClient{}}
+		for {
+			if err := w.run(); err != nil {
+				c.warm.indexErrors.Add(1)
+				time.Sleep(2 * time.Minute)
+			}
+		}
+	}()
+}
+
+type warmItem struct {
+	path, mime, expected string
+	generation           uint64
+	size, modified       int64
+	video                bool
+}
+
+func candidate(path string, size, mtime int64) (warmItem, bool) {
+	if path == "." || !fs.ValidPath(path) || strings.ContainsAny(path, ":\\\x00") || size <= 0 {
+		return warmItem{}, false
+	}
+	item := warmItem{path: path, mime: common.GetMimeType(path), size: size, modified: mtime}
+	switch item.mime {
+	case "image/jpeg", "image/png", "image/gif", "image/webp", "image/heic", "image/tiff":
+		return item, size <= maxFile
+	case "video/mp4", "video/quicktime", "video/x-m4v":
+		item.video = true
+		return item, true
+	}
+	return warmItem{}, false
+}
+
+type thumbQueue interface {
+	ReadyKeys(context.Context, int64) ([]files.ThumbnailJob, error)
+	Work(context.Context, bool, bool) (files.ThumbnailBatch, error)
+	Finish(context.Context, []files.ThumbnailAck) error
+}
+
+type warmer struct {
+	queue      thumbQueue
+	store      *thumbStore
+	video      *videos
+	source     string
+	reconciled bool
+}
+
+// Compare the indexer's receipts with the SSD directory loaded at startup.
+// This runs once and never opens the library. A lost acknowledgement is safe.
+func (w *warmer) reconcile(ctx context.Context) error {
+	var after int64
+	for {
+		list, err := w.queue.ReadyKeys(ctx, after)
+		if err != nil {
+			return err
+		}
+		var missing []files.ThumbnailAck
+		for _, job := range list {
+			if job.ID <= after || !cacheName(job.Key) {
+				return errors.New("unexpected cache receipt")
+			}
+			if !w.store.has(job.Key) {
+				missing = append(missing, files.ThumbnailAck{ID: job.ID, State: "missing"})
+			}
+			after = job.ID
+		}
+		if err := w.queue.Finish(ctx, missing); err != nil {
+			return err
+		}
+		if len(list) < 500 {
+			break
+		}
+	}
+	return nil
+}
+
+func (w *warmer) run() error {
+	ctx := context.Background()
+	if w.store.limitPending() {
+		// One non-waiting query at startup, before acknowledging ready keys.
+		// Jobs remain in SQLite until explicitly acknowledged.
+		initial, err := w.queue.Work(ctx, true, false)
+		if err != nil {
+			return err
+		}
+		if _, err := w.store.applyLimit(initial.CacheGiB); err != nil {
+			return err
+		}
+	}
+	if !w.reconciled {
+		if err := w.reconcile(ctx); err != nil {
+			return err
+		}
+		w.reconciled = true
+	}
+	s := &w.store.warm
+	// Check free space on actual work or to recover from a low-space pause.
+	limited := !w.store.roomForWarm() || (s.limited.Load() != 0 && !diskAvailable(w.store.dir.Name()))
+	if limited {
+		s.limited.Store(1)
+	} else {
+		s.limited.Store(0)
+	}
+	// The loopback request sleeps on the indexer's notification channel while
+	// idle. Never list the catalog, open the library or write cache data on an idle tick.
+	generation := w.store.generation.Load()
+	batch, err := w.queue.Work(ctx, limited, true)
+	if err != nil {
+		return err
+	}
+	trimmed, err := w.store.applyLimit(batch.CacheGiB)
+	if trimmed {
+		w.reconciled = false
+	}
+	if err != nil {
+		return err
+	}
+	s.total.Store(batch.Total)
+	s.ready.Store(batch.Ready)
+	s.failed.Store(batch.Failed)
+	s.checked.Store(batch.Ready + batch.Failed)
+	if len(batch.Tasks) == 0 || generation != w.store.generation.Load() {
+		return nil
+	}
+	s.running.Store(1)
+	defer s.running.Store(0)
+	var done []files.ThumbnailAck
+	last := time.Now()
+	for _, job := range batch.Tasks {
+		if job.ID <= 0 || !cacheName(job.Key) {
+			err = errors.New("invalid thumbnail task")
+			break
+		}
+		var result string
+		result, err = w.process(job, generation)
+		if generation != w.store.generation.Load() {
+			return nil
+		}
+		if err != nil {
+			break
+		}
+		if result == "" {
+			if !w.store.roomForWarm() || !diskAvailable(w.store.dir.Name()) {
+				s.limited.Store(1)
+			}
+			break
+		}
+		done = append(done, files.ThumbnailAck{ID: job.ID, State: result})
+		// Commit promptly and fetch fresh work even during a large import.
+		if time.Since(last) >= 4*time.Second || (!job.Remove && foreground.Load() > 0) {
+			break
+		}
+	}
+	// A locked or invalid item must not replay completed reads.
+	return errors.Join(err, w.queue.Finish(ctx, done))
+}
+
+func (w *warmer) process(job files.ThumbnailJob, generation uint64) (string, error) {
+	if generation != w.store.generation.Load() {
+		return "", nil
+	}
+	if !cacheName(job.Key) {
+		return "", errors.New("invalid key")
+	}
+	if job.Remove {
+		w.store.mu.Lock()
+		defer w.store.mu.Unlock()
+		if generation != w.store.generation.Load() {
+			return "", nil
+		}
+		if el := w.store.entries[job.Key]; el != nil {
+			if err := w.store.remove(el); err != nil {
+				return "", err
+			}
+		}
+		return "removed", nil
+	}
+	item, ok := candidate(job.Path, job.Size, job.Modified)
+	if !ok {
+		return "retry", nil
+	}
+	if w.store.has(job.Key) {
+		return "ready", nil
+	}
+	if !w.store.roomForWarm() || !diskAvailable(w.store.dir.Name()) {
+		return "", nil
+	}
+	// Return to the queue even during extended browsing to receive changes
+	// to the budget and avoid working on stale batches after a clear.
+	for i := 0; foreground.Load() > 0 || time.Now().UnixMilli()-lastRequest.Load() < 2500; i++ {
+		if i == 5 || generation != w.store.generation.Load() {
+			return "", nil
+		}
+		time.Sleep(time.Second)
+	}
+	if generation != w.store.generation.Load() {
+		return "", nil
+	}
+	if w.store.has(job.Key) {
+		return "ready", nil
+	}
+	started := time.Now()
+	root, err := os.OpenRoot(w.source)
+	if err != nil {
+		return "", err
+	}
+	item.expected, item.generation = job.Key, generation
+	name, generated := w.ensure(root, item)
+	root.Close()
+	if generated {
+		w.store.warm.generated.Add(1)
+	}
+	if generated || name == "" {
+		time.Sleep(min(15*time.Second, max(300*time.Millisecond, 3*time.Since(started))))
+	}
+	if name != "" {
+		return "ready", nil
+	}
+	if !w.store.roomForWarm() || !diskAvailable(w.store.dir.Name()) {
+		return "", nil
+	}
+	return "retry", nil
+}
+
+func (w *warmer) ensure(root *os.Root, item warmItem) (string, bool) {
+	// A malformed media item must not terminate the server during prefetch.
+	defer func() { _ = recover() }()
+	local, err := filepath.Localize(item.path)
+	if err != nil {
+		return "", false
+	}
+	f, err := root.Open(local)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() != item.size || info.ModTime().UnixMilli() != item.modified {
+		return "", false
+	}
+	name := identity(f, item.mime)
+	if name == "" || (item.expected != "" && item.expected != name) {
+		return "", false
+	}
+	if w.store.has(name) {
+		return name, false
+	}
+	gate := slot
+	if item.video {
+		gate = w.video.posters
+	}
+	gate <- struct{}{}
+	defer func() { <-gate }()
+	if w.store.has(name) {
+		return name, false
+	}
+	if item.generation != w.store.generation.Load() || !w.store.roomForWarm() {
+		return "", false
+	}
+	var data []byte
+	if item.video {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		data, err = w.video.poster(ctx, f)
+	} else {
+		if info.Size() > maxFile {
+			return "", false
+		}
+		source, e := io.ReadAll(io.LimitReader(f, maxFile+1))
+		if e != nil || len(source) > maxFile {
+			return "", false
+		}
+		data, err = render(source, thumb, item.mime)
+	}
+	if err != nil || !w.store.remember(f, item.mime, name, data, true) {
+		return "", false
+	}
+	return name, true
+}

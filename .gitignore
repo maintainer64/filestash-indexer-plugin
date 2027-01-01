@@ -21,3 +21,8 @@ __pycache__/
 *.key
 *.log
 *.bak
+/immich/immich
+/immich/immich-view
+*.oidc
+filestash-admin.txt
+local.env

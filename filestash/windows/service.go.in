@@ -1,0 +1,149 @@
+// Windows service entry point. Modified January 2027 under AGPL-3.0.
+package main
+
+import (
+	"bytes"
+	"crypto/rand"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
+	"path/filepath"
+
+	"github.com/gorilla/mux"
+	"github.com/mickael-kerjean/filestash/server/pkg/admin"
+	"github.com/mickael-kerjean/filestash/server/pkg/config"
+	"github.com/mickael-kerjean/filestash/server/pkg/deployment"
+	"github.com/mickael-kerjean/filestash/server/pkg/env"
+	local "github.com/mickael-kerjean/filestash/server/plugin/plg_backend_local"
+	preview "github.com/mickael-kerjean/filestash/server/plugin/plg_preview"
+	"golang.org/x/crypto/bcrypt"
+)
+
+//go:embed source.zip
+var source []byte
+
+func writeNew(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	return errors.Join(err, f.Close())
+}
+
+func setup() error {
+	password, admin := rand.Text(), rand.Text()
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return err
+	}
+	adminHash, err := bcrypt.GenerateFromPassword([]byte(admin), bcrypt.DefaultCost)
+	if err != nil {
+		return err
+	}
+	clientSecret, err := os.ReadFile(deployment.KeyFile("filestash.oidc"))
+	if err != nil || len(clientSecret) < 48 || bytes.ContainsAny(clientSecret, "\x00\r\n") {
+		return errors.New("missing Filestash OIDC client secret")
+	}
+	secret := rand.Text()[:16]
+	idp, _ := json.Marshal(map[string]string{
+		"type": "openid", "OpenID_Config_URL": deployment.DiscoveryURL(),
+		"Client_ID": deployment.ClientID(), "Client_Secret": string(clientSecret), "Scope": "openid profile email",
+	})
+	mapping, _ := json.Marshal(map[string]any{"Files": map[string]string{
+		"type": "local", "password": password, "path": "/", "username": "{{ .preferred_username }}",
+	}})
+	conf := map[string]any{
+		"middleware": map[string]any{
+			"identity_provider": map[string]string{"type": "openid", "params": string(idp)},
+			"attribute_mapping": map[string]string{"related_backend": "Files", "params": string(mapping)},
+		},
+		"connections": []map[string]string{{"type": "local", "label": "Files"}},
+		"general":     map[string]any{"host": deployment.Host(), "port": 8334, "secret_key": secret, "force_ssl": true, "upload_button": true},
+		"features":    map[string]any{"share": map[string]bool{"enable": false}},
+		"auth":        map[string]string{"admin": string(adminHash)},
+	}
+	raw, err := json.MarshalIndent(conf, "", "  ")
+	if err != nil {
+		return err
+	}
+	for _, folder := range []string{"state/certs", "state/config", "state/db", "state/log", "state/plugins", "state/search", "cache"} {
+		if err := os.MkdirAll(filepath.Join(os.Getenv("FILESTASH_PATH"), folder), 0700); err != nil {
+			return err
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(env.CONFIG_PATH, "config.json")); !os.IsNotExist(err) {
+		return errors.New("refusing to overwrite configuration")
+	}
+	config.InitSecretDerivate(secret)
+	if err := writeNew(deployment.KeyFile("filestash-admin.txt"), []byte(admin)); err != nil {
+		return err
+	}
+	if err := writeNew(filepath.Join(os.Getenv("FILESTASH_PATH"), "local.env"), []byte("FILESTASH_ACCESS_HASH="+string(hash)+"\n")); err != nil {
+		return err
+	}
+	return config.SaveConfig(raw)
+}
+
+func start() error {
+	if len(os.Args) != 2 {
+		return errors.New("usage: filestash setup | serve | serve-metrics")
+	}
+	if err := deployment.Validate(); err != nil {
+		return err
+	}
+	switch os.Args[1] {
+	case "setup":
+		return setup()
+	case "serve", "serve-metrics":
+		if os.Args[1] == "serve-metrics" {
+			if err := preview.StartMetrics(); err != nil {
+				return err
+			}
+		}
+		if err := local.Register(os.Getenv("FILESTASH_ROOT"), []byte(os.Getenv("FILESTASH_ACCESS_HASH"))); err != nil {
+			return err
+		}
+		if err := preview.RegisterVideo(); err != nil {
+			return err
+		}
+		admin.ThumbnailUsage = preview.ThumbnailUsage
+		admin.ClearThumbnails = preview.ClearThumbnails
+		r := mux.NewRouter()
+		// LibreOffice's worker needs SharedArrayBuffer in a secure, isolated context.
+		r.Use(func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
+				w.Header().Set("Cross-Origin-Embedder-Policy", "require-corp")
+				next.ServeHTTP(w, req)
+			})
+		})
+		r.HandleFunc("/source.zip", func(w http.ResponseWriter, req *http.Request) {
+			w.Header().Set("Content-Type", "application/zip")
+			w.Header().Set("Content-Disposition", "attachment; filename=filestash-source.zip")
+			w.Write(source)
+		}).Methods("GET")
+		Run(r)
+		return nil
+	default:
+		return errors.New("expected setup, serve or serve-metrics")
+	}
+}
+
+// Both sign-in paths must use the same configured provider and client.
+func validateConfig() error {
+	cfg := config.Config
+	var params map[string]string
+	if cfg.Get("middleware.identity_provider.type").String() != "openid" ||
+		json.Unmarshal([]byte(cfg.Get("middleware.identity_provider.params").String()), &params) != nil ||
+		params["Client_ID"] != deployment.ClientID() || params["Client_Secret"] == "" ||
+		params["OpenID_Config_URL"] != deployment.DiscoveryURL() ||
+		cfg.Get("middleware.attribute_mapping.related_backend").String() != "Files" ||
+		len(cfg.Get("auth.admin").String()) != 60 || cfg.Get("general.port").Int() != 8334 ||
+		!cfg.Get("general.force_ssl").Bool() || cfg.Get("general.host").String() != deployment.Host() {
+		return errors.New("Filestash configuration does not match the Windows profile")
+	}
+	return nil
+}

@@ -1,0 +1,45 @@
+//go:build !windows
+
+// Filestash library. AGPL-3.0.
+package files
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"runtime"
+	"strings"
+
+	"golang.org/x/sys/unix"
+)
+
+// Local development can list and mark duplicates. No unlink-by-name fallback.
+func copyVersion(root *os.Root, rel string, size int64) (string, error) {
+	path := ""
+	for part := range strings.SplitSeq(rel, "/") {
+		path += part
+		fi, err := root.Lstat(path)
+		if err != nil || fi.Mode()&os.ModeSymlink != 0 || path == rel && !fi.Mode().IsRegular() {
+			return "", errCopyChanged
+		}
+		path += "/"
+	}
+	f, err := root.OpenFile(rel, os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	var s unix.Stat_t
+	if err := unix.Fstat(int(f.Fd()), &s); err != nil {
+		return "", err
+	}
+	runtime.KeepAlive(f)
+	if s.Mode&unix.S_IFMT != unix.S_IFREG || s.Nlink != 1 || s.Size != size {
+		return "", errCopyChanged
+	}
+	return fmt.Sprintf("%x:%x:%x:%x:%x", s.Dev, s.Ino, s.Size, s.Ctim.Sec, s.Ctim.Nsec), nil
+}
+
+func removeDuplicate(context.Context, *os.Root, string, string, string, string, int64) error {
+	return os.ErrPermission
+}

@@ -1,0 +1,135 @@
+// Aggregate preview metrics. No object keys, file names, sessions or user labels.
+package plg_preview
+
+import (
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"sync"
+	"time"
+)
+
+const posterCacheLimit = 32 << 20
+const posterLimit = 512
+const imageLimit = 1024
+
+var bounds = [...]time.Duration{10 * time.Millisecond, 50 * time.Millisecond, 100 * time.Millisecond, 250 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second, 5 * time.Second, 10 * time.Second, 30 * time.Second, 60 * time.Second}
+
+type totals struct {
+	Queued, Active, Bytes, Items, In, Out, Hits, Misses, Evicted int64
+	OK, Failed, Cancelled, Timeouts, Wait, Duration              int64
+	Buckets                                                      [len(bounds)]int64
+}
+type meter struct {
+	mu   sync.Mutex
+	data totals
+}
+
+var images, screens, posters, clips meter
+
+func (m *meter) change(fn func(*totals)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	fn(&m.data)
+}
+
+type measurement struct {
+	m      *meter
+	start  time.Time
+	active bool
+}
+
+func begin(m *meter) *measurement {
+	foreground.Add(1)
+	m.change(func(t *totals) { t.Queued++ })
+	return &measurement{m: m, start: time.Now()}
+}
+func (q *measurement) acquired() {
+	q.active = true
+	q.m.change(func(t *totals) { t.Queued--; t.Active++; t.Wait += time.Since(q.start).Nanoseconds() })
+}
+func (q *measurement) finish(req *http.Request, err error) {
+	lastRequest.Store(time.Now().UnixMilli())
+	foreground.Add(-1)
+	elapsed := time.Since(q.start)
+	q.m.change(func(t *totals) {
+		if q.active {
+			t.Active--
+		} else {
+			t.Queued--
+			t.Wait += elapsed.Nanoseconds()
+		}
+		switch {
+		case err == nil:
+			t.OK++
+		case req.Context().Err() != nil:
+			t.Cancelled++
+		case !q.active:
+			t.Timeouts++
+		default:
+			t.Failed++
+		}
+		t.Duration += elapsed.Nanoseconds()
+		for j, limit := range bounds {
+			if elapsed <= limit {
+				t.Buckets[j]++
+			}
+		}
+	})
+}
+
+func (m *meter) write(w io.Writer, kind string) {
+	m.mu.Lock()
+	t := m.data
+	m.mu.Unlock()
+	fmt.Fprintf(w, "filestash_preview_queued{kind=%q} %d\nfilestash_preview_active{kind=%q} %d\n", kind, t.Queued, kind, t.Active)
+	fmt.Fprintf(w, "filestash_preview_input_bytes_total{kind=%q} %d\nfilestash_preview_output_bytes_total{kind=%q} %d\n", kind, t.In, kind, t.Out)
+	fmt.Fprintf(w, "filestash_preview_wait_seconds_total{kind=%q} %.6f\n", kind, float64(t.Wait)/1e9)
+	for i, r := range []string{"ok", "error", "cancelled", "timeout"} {
+		fmt.Fprintf(w, "filestash_preview_requests_total{kind=%q,result=%q} %d\n", kind, r, []int64{t.OK, t.Failed, t.Cancelled, t.Timeouts}[i])
+	}
+	count := t.OK + t.Failed + t.Cancelled + t.Timeouts
+	for j, limit := range bounds {
+		fmt.Fprintf(w, "filestash_preview_duration_seconds_bucket{kind=%q,le=\"%g\"} %d\n", kind, limit.Seconds(), t.Buckets[j])
+	}
+	fmt.Fprintf(w, "filestash_preview_duration_seconds_bucket{kind=%q,le=\"+Inf\"} %d\nfilestash_preview_duration_seconds_count{kind=%q} %d\nfilestash_preview_duration_seconds_sum{kind=%q} %.6f\n", kind, count, kind, count, kind, float64(t.Duration)/1e9)
+	if kind != "clip" {
+		fmt.Fprintf(w, "filestash_preview_hits_total{kind=%q} %d\nfilestash_preview_misses_total{kind=%q} %d\n", kind, t.Hits, kind, t.Misses)
+	}
+}
+
+func (m *meter) writeCache(w io.Writer, name string, maxBytes, maxItems int) {
+	m.mu.Lock()
+	t := m.data
+	m.mu.Unlock()
+	fmt.Fprintf(w, "filestash_cache_bytes{cache=%q} %d\nfilestash_cache_limit_bytes{cache=%q} %d\n", name, t.Bytes, name, maxBytes)
+	fmt.Fprintf(w, "filestash_cache_entries{cache=%q} %d\nfilestash_cache_limit_entries{cache=%q} %d\nfilestash_cache_evictions_total{cache=%q} %d\n", name, t.Items, name, maxItems, name, t.Evicted)
+}
+
+func previewMetrics(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "GET" || r.URL.Path != "/metrics" {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	writeThumbMetrics(w)
+	images.writeCache(w, "images", maxCache, imageLimit)
+	posters.writeCache(w, "posters", posterCacheLimit, posterLimit)
+	images.write(w, "photo")
+	screens.write(w, "screen")
+	posters.write(w, "poster")
+	clips.write(w, "clip")
+}
+
+// This listener is deliberately separate from the user-facing router.
+func StartMetrics() error {
+	ln, err := net.Listen("tcp4", "127.0.0.1:8336")
+	if err != nil {
+		return err
+	}
+	s := &http.Server{Handler: http.HandlerFunc(previewMetrics), ReadHeaderTimeout: 3 * time.Second, WriteTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 4096}
+	go s.Serve(ln)
+	return nil
+}

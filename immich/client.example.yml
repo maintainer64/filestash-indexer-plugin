@@ -1,0 +1,14 @@
+# Example list entry for identity_providers.oidc.clients.
+# Match client_id to --oidc-client-id. Limit access to trusted library users.
+- client_id: immich-view
+  client_name: 'Immich View'
+  public: true
+  authorization_policy: two_factor
+  require_pkce: true
+  pkce_challenge_method: S256
+  token_endpoint_auth_method: none
+  consent_mode: explicit
+  redirect_uris: ['app.immich:///oauth-callback']
+  scopes: [openid, profile, email]
+  grant_types: [authorization_code]
+  response_types: [code]

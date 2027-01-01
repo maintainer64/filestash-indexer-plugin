@@ -1,0 +1,341 @@
+package files
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	. "github.com/mickael-kerjean/filestash/server/pkg/core"
+)
+
+type librarySandbox struct {
+	IBackend
+	dir string
+}
+
+func (b librarySandbox) Stat(p string) (os.FileInfo, error) { return os.Stat(filepath.Join(b.dir, p)) }
+
+func TestCatalogAccess(t *testing.T) {
+	dir := t.TempDir()
+	ctx := &App{Session: map[string]string{"type": "local", "path": "/"}, Backend: librarySandbox{dir: dir}}
+	if !librarySession(ctx) {
+		t.Fatal("local library")
+	}
+	ctx.Share.Id = "share"
+	if librarySession(ctx) {
+		t.Fatal("share")
+	}
+	ctx.Share.Id = ""
+	ctx.Session["path"] = "/limited/"
+	if librarySession(ctx) {
+		t.Fatal("partial session")
+	}
+	ctx.Session["path"] = "/"
+	for _, name := range []string{"a.jpg", "копия.jpg"} {
+		if e := os.WriteFile(filepath.Join(dir, name), []byte("AB"), 0600); e != nil {
+			t.Fatal(e)
+		}
+	}
+	for _, name := range []string{".", "../x", "/a.jpg", "missing", "a.jpg:test", "dir\\a.jpg"} {
+		if libraryVisible(ctx, name, 2, 0) {
+			t.Fatalf("leak %q", name)
+		}
+	}
+	if libraryVisible(ctx, "a.jpg", 3, 0) || libraryVisible(ctx, "a.jpg", 2, 1) {
+		t.Fatal("stale item")
+	}
+	got := visibleCopies(context.Background(), ctx, []libraryCopies{
+		{2, []string{"a.jpg", "копия.jpg", "missing"}},
+		{2, []string{"a.jpg", "missing"}},
+	})
+	if len(got) != 1 || len(got[0].Paths) != 2 {
+		t.Fatalf("%+v", got)
+	}
+}
+
+type catalogTransport func(*http.Request) (*http.Response, error)
+
+func (f catalogTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestCatalogRequests(t *testing.T) {
+	dir := t.TempDir()
+	ctx := &App{Session: map[string]string{"type": "local", "path": "/"}, Backend: librarySandbox{dir: dir}}
+	snapshots.entries = nil
+	t.Cleanup(func() { snapshots.entries = nil })
+	prev, oldClient := libraryTokenFile, libraryHTTP
+	t.Cleanup(func() { libraryTokenFile, libraryHTTP = prev, oldClient })
+	libraryTokenFile = filepath.Join(dir, "service.token")
+	key := strings.Repeat("X", 48)
+	for name, content := range map[string]string{"service.token": key, "a.pdf": "AB", "b.pdf": "AB"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hits := 0
+	libraryHTTP = &http.Client{Transport: catalogTransport(func(r *http.Request) (*http.Response, error) {
+		hits++
+		if r.Method != "GET" || r.URL.Host != "127.0.0.1:8335" || r.Header.Get("Authorization") != "Bearer "+key || r.URL.Query().Has("token") {
+			t.Fatal("bad service request")
+		}
+		var raw string
+		switch r.URL.Path {
+		case "/v1/status":
+			raw = `{"indexed_ms":111,"files":2,"groups":1,"internal":"private"}`
+		case "/v1/files":
+			if r.URL.Query().Get("offset") == "2" && r.URL.Query().Get("limit") == "3" {
+				raw = `[{"path":"missing1","bytes":1},{"path":"missing2","bytes":1},{"path":"b.pdf","bytes":2}]`
+				break
+			}
+			if r.URL.Query().Get("limit") != "61" || r.URL.Query().Get("q") != "sample" {
+				t.Fatal("bad query")
+			}
+			raw = `[{"path":"a.pdf","bytes":2},{"path":"../private","bytes":3},{"path":"missing","bytes":1}]`
+		case "/v1/duplicates":
+			raw = `[{"bytes_each":2,"paths":["a.pdf","b.pdf","missing"]}]`
+		default:
+			t.Fatal("unexpected request")
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(raw))}, nil
+	})}
+	request := func(q string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		FileLibrary(ctx, w, httptest.NewRequest("GET", "/api/files/library?"+q, nil))
+		return w
+	}
+	for q, want := range map[string]string{"mode=status": `"files":2`, "mode=files&q=sample&limit=5000&token=test": "a.pdf", "mode=duplicates": "b.pdf"} {
+		w := request(q)
+		if w.Code != 200 || !strings.Contains(w.Body.String(), want) || w.Header().Get("Cache-Control") != "private, no-store" {
+			t.Fatal(q, w.Code)
+		}
+		for _, s := range []string{"private", "missing", key} {
+			if strings.Contains(w.Body.String(), s) {
+				t.Fatal("data leak")
+			}
+		}
+	}
+	w := request("mode=files&offset=2&limit=2")
+	var batch struct {
+		Items []libraryFile `json:"items"`
+		More  bool          `json:"more"`
+		Next  int           `json:"next_offset"`
+	}
+	if e := json.Unmarshal(w.Body.Bytes(), &batch); e != nil || len(batch.Items) != 0 || !batch.More || batch.Next != 4 {
+		t.Fatal("filtered raw offsets", w.Body.String())
+	}
+	var groups struct {
+		Items []libraryCopies `json:"items"`
+		More  bool            `json:"more"`
+		Next  int             `json:"next_offset"`
+		ID    string          `json:"snapshot"`
+	}
+	w = request("mode=duplicates&offset=0&limit=1")
+	if e := json.Unmarshal(w.Body.Bytes(), &groups); e != nil || len(groups.Items) != 1 || groups.More || groups.Next != 1 || groups.ID == "" {
+		t.Fatal("duplicate range", w.Body.String())
+	}
+	before := hits
+	for _, q := range []string{"mode=files&offset=-1", "mode=duplicates&limit=0", "mode=files&limit=abc", "mode=thumbnails", "mode=thumbnails/ack",
+		"mode=files&from=2025-02-29", "mode=files&time_field=unknown",
+		"mode=files&from=2026-12-15&until=2026-12-15", "mode=files&time_field=filename&from=2026-01-01T00:00:00Z"} {
+		if r := request(q); r.Code == 200 || hits != before {
+			t.Fatal("unexpected browser request", q)
+		}
+	}
+	ctx.Share.Id = "external"
+	if w := request("mode=status"); w.Code == 200 || hits != before {
+		t.Fatal("share access")
+	}
+}
+
+// The initial scan inserts new large groups ahead of page one. A visitor
+// advancing to page two must still get group 21 of the original listing.
+func TestDuplicatePagesDuringScan(t *testing.T) {
+	old, f := libraryHTTP, libraryTokenFile
+	snapshots.entries = nil
+	t.Cleanup(func() { libraryHTTP, libraryTokenFile = old, f; snapshots.entries = nil })
+	libraryTokenFile = filepath.Join(t.TempDir(), "indexer.token")
+	if err := os.WriteFile(libraryTokenFile, []byte(strings.Repeat("k", 48)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	makeGroup := func(i int) libraryCopies {
+		return libraryCopies{int64(3000 - i), []string{fmt.Sprintf("Архив %d/2025/DCIM/img.jpg", i), fmt.Sprintf("Диск %d/2025/DCIM/img.jpg", i)}}
+	}
+	var rows []libraryCopies
+	for i := 1; i <= 501; i++ {
+		rows = append(rows, makeGroup(i))
+	}
+	indexed := int64(111)
+	unstable := true
+	libraryHTTP = &http.Client{Transport: catalogTransport(func(r *http.Request) (*http.Response, error) {
+		var value any
+		if r.URL.Path == "/v1/status" {
+			if indexed != 0 {
+				value = libraryReport{Indexed: indexed, Checked: len(rows) * 2, Groups: len(rows)}
+			}
+		} else if r.URL.Query().Get("offset") == "0" {
+			value = rows[:500]
+			if unstable {
+				rows = append([]libraryCopies{makeGroup(0)}, rows...)
+				unstable = false
+			}
+		} else {
+			value = rows[500:]
+		}
+		b, err := json.Marshal(value)
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(b)))}, err
+	})}
+	ctx := context.Background()
+	first, err := getSnapshot(ctx, "")
+	if err != nil || len(first.groups) != 502 {
+		t.Fatalf("unstable batch: %v", err)
+	}
+	if small, more := first.page(7, 3); len(small) != 3 || !more || small[0].Bytes != makeGroup(7).Bytes {
+		t.Fatal("limit and offset")
+	}
+	one, more := first.page(0, 20)
+	if !more || one[19].Bytes != makeGroup(19).Bytes {
+		t.Fatal("page one")
+	}
+	rows = append([]libraryCopies{makeGroup(-1)}, rows...)
+	newer, err := getSnapshot(ctx, "")
+	if err != nil || newer.id == first.id {
+		t.Fatal("refresh", err)
+	}
+	same, err := getSnapshot(ctx, first.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	two, more := same.page(20, 20)
+	if !more || two[0].Bytes != makeGroup(20).Bytes || two[0].Paths[0] == two[0].Paths[1] {
+		t.Fatal("repeated or missing group")
+	}
+	if tail, more := same.page(500, 20); len(tail) != 2 || more {
+		t.Fatal("tail")
+	}
+	if _, err := getSnapshot(ctx, "expired"); err != snapshotGone {
+		t.Fatal("expired snapshot")
+	}
+	indexed = 112
+	if _, err := getSnapshot(ctx, first.id); err != snapshotGone {
+		t.Fatal("reused stale generation")
+	}
+	valid, err := getSnapshot(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexed = 0
+	if _, err := getSnapshot(ctx, valid.id); err != snapshotGone {
+		t.Fatal("reused snapshot while selected folders changed")
+	}
+	indexed = 113
+	rows[1].Paths[0] = rows[2].Paths[0]
+	rows = append(rows, makeGroup(700))
+	if _, err := getSnapshot(ctx, ""); err == nil {
+		t.Fatal("accepted duplicated full path")
+	}
+}
+
+func TestThumbnailWorker(t *testing.T) {
+	prev, client := libraryTokenFile, libraryHTTP
+	t.Cleanup(func() { libraryTokenFile = prev; libraryHTTP = client })
+	libraryTokenFile = filepath.Join(t.TempDir(), "token")
+	token := strings.Repeat("a", 48)
+	if err := os.WriteFile(libraryTokenFile, []byte(token), 0600); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	libraryHTTP = &http.Client{Transport: catalogTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "127.0.0.1:8335" || r.Header.Get("Authorization") != "Bearer "+token {
+			t.Fatal("auth")
+		}
+		calls++
+		body := "{}"
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/v1/thumbnails" && r.URL.Query().Get("after") == "7":
+			body = `[{"id":9,"key":"key"}]`
+		case r.Method == "GET" && r.URL.Path == "/v1/thumbnails" && r.URL.Query().Get("wait") == "1":
+			if deadline, ok := r.Context().Deadline(); !ok || time.Until(deadline) <= time.Minute {
+				t.Fatal("long poll would time out before the indexer replies")
+			}
+			if r.URL.Query().Get("remove") == "1" {
+				body = `{"tasks":null,"total":7,"cache_gib":18}`
+				break
+			}
+			body = `{"tasks":[{"id":8,"key":"thumb","path":"a.heic","bytes":25,"modified_ms":45}],"total":7}`
+		case r.Method == "POST" && r.URL.Path == "/v1/thumbnails/ack":
+			data, _ := io.ReadAll(r.Body)
+			if string(data) != `[{"id":8,"state":"ready"}]` || r.Header.Get("Content-Type") != "application/json" {
+				t.Fatal("ack")
+			}
+		default:
+			t.Fatal("unexpected request", r.URL)
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	ctx := context.Background()
+	var worker CatalogClient
+	keys, e := worker.ReadyKeys(ctx, 7)
+	if e != nil || len(keys) != 1 || keys[0].ID != 9 {
+		t.Fatal(keys, e)
+	}
+	// A minute-long idle cycle must neither consult the token file nor
+	// acknowledge anything. Limited mode still requests pending removals.
+	libraryTokenFile += ".absent"
+	b, e := worker.Work(ctx, true, true)
+	if e != nil || len(b.Tasks) != 0 || b.Total != 7 || b.CacheGiB != 18 || worker.Finish(ctx, nil) != nil || calls != 2 {
+		t.Fatal("idle request", calls, b, e)
+	}
+	b, e = worker.Work(ctx, false, true)
+	if e != nil || len(b.Tasks) != 1 || b.Tasks[0].Size != 25 || b.Total != 7 {
+		t.Fatal(b, e)
+	}
+	if e = worker.Finish(ctx, []ThumbnailAck{{8, "ready"}}); e != nil || calls != 4 {
+		t.Fatal(calls, e)
+	}
+}
+
+func TestThumbnailTokenRotation(t *testing.T) {
+	prev, client := libraryTokenFile, libraryHTTP
+	t.Cleanup(func() { libraryTokenFile = prev; libraryHTTP = client })
+	libraryTokenFile = filepath.Join(t.TempDir(), "test-token")
+	token := strings.Repeat("b", 48)
+	if err := os.WriteFile(libraryTokenFile, []byte(token), 0600); err != nil {
+		t.Fatal(err)
+	}
+	libraryHTTP = &http.Client{Transport: catalogTransport(func(r *http.Request) (*http.Response, error) {
+		status := http.StatusOK
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			status = http.StatusUnauthorized
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	})}
+	worker := CatalogClient{token: strings.Repeat("a", 48)}
+	if _, err := worker.Work(context.Background(), false, true); err == nil {
+		t.Fatal("stale credential accepted")
+	}
+	if _, err := worker.Work(context.Background(), false, true); err != nil {
+		t.Fatal("credential was not refreshed", err)
+	}
+}
+
+func TestLibraryPeriod(t *testing.T) {
+	for _, args := range []url.Values{
+		{"from": {"2024-02-29"}, "until": {"2024-03-01"}, "time_field": {"filename"}},
+		{"from": {"2024-03-09T19:00:00Z"}, "time_field": {"created"}},
+		{"until": {"2024-03-10T19:00:00.000Z"}, "time_field": {"modified"}},
+		{"from": {"2024-03-10T00:00:00-05:00"}, "until": {"2024-03-11T00:00:00-04:00"}},
+	} {
+		q := url.Values{}
+		if !libraryPeriod(args, q) || q.Encode() != args.Encode() {
+			t.Fatal("date filter lost before pagination", args, q)
+		}
+	}
+}

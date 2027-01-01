@@ -1,0 +1,519 @@
+package plg_preview
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/mickael-kerjean/filestash/server/pkg/files"
+)
+
+func testStore(t *testing.T, dir string, limit int64) *thumbStore {
+	t.Helper()
+	c, err := openStore(dir, limit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.dir.Close() })
+	return c
+}
+func thumbName(n int) string { return fmt.Sprintf("%x.thumb", sha256.Sum256([]byte(fmt.Sprint(n)))) }
+func TestThumbQuota(t *testing.T) {
+	dir := t.TempDir()
+	data := bytes.Repeat([]byte{2}, 4070)
+	limit := 2 * charge(int64(len(data)+32))
+	c := testStore(t, dir, limit)
+	a, b, d := thumbName(0), thumbName(1), thumbName(2)
+	if !c.put(a, data, true) || c.put(b, data, true) || !c.put(b, data, false) || c.used != limit {
+		t.Fatal("background reserve or accounting")
+	}
+	if !bytes.Equal(c.get(a), data) || !c.put(d, data, false) || !c.has(a) || c.has(b) || !c.has(d) || c.evicted.Load() != 1 {
+		t.Fatal("LRU")
+	}
+	if c.put("../other", data, false) || c.put(b, make([]byte, maxThumbnail+1), false) || c.used > limit {
+		t.Fatal("unexpected write")
+	}
+	if err := c.dir.WriteFile(scratch, []byte("interrupted"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c.dir.Close()
+	c = testStore(t, dir, limit)
+	if c.used != limit || !bytes.Equal(c.get(a), data) || !bytes.Equal(c.get(d), data) {
+		t.Fatal("restart")
+	}
+	if _, err := c.dir.Stat(scratch); !os.IsNotExist(err) {
+		t.Fatal("pending write not cleaned")
+	}
+	if err := c.dir.WriteFile(d, bytes.Repeat([]byte{'x'}, 200), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if c.get(d) != nil || c.has(d) || c.used != limit/2 {
+		t.Fatal("corrupt item")
+	}
+	if err := c.dir.WriteFile("keep.txt", []byte("unrelated"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, e := openStore(dir, 1); e == nil {
+		t.Fatal("accepted mixed folder")
+	}
+	if _, e := c.dir.Stat("keep.txt"); e != nil {
+		t.Fatal("deleted unrelated file")
+	}
+}
+
+func fixtureJPEG(t *testing.T, path string, n uint8) []byte {
+	t.Helper()
+	img := image.NewGray(image.Rect(0, 0, 640, 320))
+	for i := range img.Pix {
+		img.Pix[i] = color.Gray{Y: n}.Y
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, buf.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func useStore(t *testing.T, c *thumbStore) {
+	prev := persistent.Swap(c)
+	prevCache, seq, n := cache, order, used
+	cache, order, used = make(map[key][]byte), nil, 0
+	old := images.data
+	images.data = totals{}
+	t.Cleanup(func() { persistent.Store(prev); cache, order, used = prevCache, seq, n; images.data = old })
+}
+func TestThumbWarmAndReuse(t *testing.T) {
+	src, dir := t.TempDir(), t.TempDir()
+	filename := "family.jpg"
+	path := filepath.Join(src, filename)
+	raw := fixtureJPEG(t, path, 80)
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	c := testStore(t, dir, diskBudget)
+	item, ok := candidate(filename, st.Size(), st.ModTime().UnixMilli())
+	if !ok {
+		t.Fatal("supported JPEG missing")
+	}
+	w := warmer{store: c}
+	name, gen := w.ensure(root, item)
+	if !gen || name == "" {
+		t.Fatal("missing background thumbnail")
+	}
+	if again, g := w.ensure(root, item); g || again != name {
+		t.Fatal("duplicate work")
+	}
+	c.dir.Close()
+	c = testStore(t, dir, diskBudget)
+	useStore(t, c)
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An EOF-positioned reader and an occupied decode slot prove a hit needs
+	// neither a source read nor decoder time.
+	f.Seek(0, io.SeekEnd)
+	req := httptest.NewRequest("GET", "/api/files/cat?path=/family.jpg&thumbnail=true", nil)
+	var rw http.ResponseWriter = httptest.NewRecorder()
+	slot <- struct{}{}
+	done := make(chan error, 1)
+	go func() {
+		r, e := (previewer{}).Generate(f, nil, &rw, req)
+		if e == nil {
+			cfg, err := jpeg.DecodeConfig(r)
+			r.Close()
+			if err != nil || cfg.Width != 400 {
+				e = fmt.Errorf("bad JPEG")
+			}
+		}
+		done <- e
+	}()
+	select {
+	case e := <-done:
+		<-slot
+		if e != nil {
+			t.Fatal(e)
+		}
+	case <-time.After(3 * time.Second):
+		<-slot
+		<-done
+		t.Fatal("cached thumbnail waited for decoder")
+	}
+	if images.data.In != 0 || images.data.Hits != 1 || c.hits.Load() != 1 || rw.Header().Get("ETag") == "" {
+		t.Fatal("cache did not bypass source")
+	}
+	if actual, e := os.ReadFile(path); e != nil || !bytes.Equal(actual, raw) {
+		t.Fatal("changed original")
+	}
+	cached := c.get(name)
+	req.Header.Set("If-None-Match", rw.Header().Get("ETag"))
+	if jpegHeader(&rw, req, cached) != 0 {
+		t.Fatal("conditional response")
+	}
+	if e := os.Rename(path, path+".old"); e != nil {
+		t.Fatal(e)
+	}
+	fixtureJPEG(t, path, 80)
+	if err := os.Chtimes(path, st.ModTime(), st.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	f, err = os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := identity(f, item.mime)
+	f.Close()
+	if next == "" || next == name {
+		t.Fatal("atomic replacement used stale thumbnail")
+	}
+	if runtime.GOOS == "windows" {
+		time.Sleep(20 * time.Millisecond)
+		if err = os.WriteFile(path, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err = os.Chtimes(path, st.ModTime(), st.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+		f, err = os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		current := identity(f, item.mime)
+		f.Close()
+		if current == "" || current == next {
+			t.Fatal("in-place change with restored mtime missed")
+		}
+	}
+	result := httptest.NewRecorder()
+	previewMetrics(result, httptest.NewRequest("GET", "/metrics", nil))
+	if !strings.Contains(result.Body.String(), "filestash_thumb_entries 1\n") || strings.Contains(result.Body.String(), "family") || strings.Contains(result.Body.String(), name) {
+		t.Fatal("metrics missing or sensitive")
+	}
+}
+
+func TestThumbConcurrent(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "a.jpg")
+	fixtureJPEG(t, src, 32)
+	c := testStore(t, t.TempDir(), diskBudget)
+	useStore(t, c)
+	var group sync.WaitGroup
+	for range 16 {
+		group.Go(func() {
+			f, err := os.Open(src)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			req := httptest.NewRequest("GET", "/api/files/cat?path=/a.jpg&thumbnail=true", nil)
+			var rw http.ResponseWriter = httptest.NewRecorder()
+			r, err := (previewer{}).Generate(f, nil, &rw, req)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			r.Close()
+		})
+	}
+	group.Wait()
+	if c.writes.Load() != 1 || c.hits.Load() != 15 || images.data.Misses != 1 {
+		t.Fatalf("writes=%d hits=%d misses=%d", c.writes.Load(), c.hits.Load(), images.data.Misses)
+	}
+}
+func TestThumbPolicy(t *testing.T) {
+	for _, p := range []string{"../outside.jpg", "a\\b.jpg", "/absolute.jpg", "C:/other.jpg", "file:alt.jpg", "file.pdf", "clip.mkv", "name.exe"} {
+		if _, ok := candidate(p, 1, 2); ok {
+			t.Fatal(p)
+		}
+	}
+	if _, ok := candidate("big.jpg", maxFile+1, 2); ok {
+		t.Fatal("size cap")
+	}
+	for _, p := range []string{"a.JPG", "sub/фото.HEIC", "a.HEIF", "x.png", "x.webp", "x.MOV", "x.MP4", "a.m4v"} {
+		if _, ok := candidate(p, 1, 2); !ok {
+			t.Fatal(p)
+		}
+	}
+}
+
+func TestThumbMovie(t *testing.T) {
+	bin := os.Getenv("FILESTASH_TEST_FFMPEG")
+	if bin == "" {
+		t.Skip("FFmpeg not available")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "clip.mp4")
+	if e := exec.Command(bin, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "smptebars=size=320x180:rate=10", "-t", "1", "-threads", "1", "-c:v", "libx264", path).Run(); e != nil {
+		t.Fatal(e)
+	}
+	v := &videos{binary: bin, posters: make(chan struct{}, 1)}
+	c := testStore(t, t.TempDir(), diskBudget)
+	useStore(t, c)
+	w := warmer{store: c, video: v}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item, _ := candidate("clip.mp4", st.Size(), st.ModTime().UnixMilli())
+	name, gen := w.ensure(root, item)
+	if !gen || !c.has(name) {
+		t.Fatal("no poster")
+	}
+	v.binary = filepath.Join(dir, "does-not-exist")
+	var rw http.ResponseWriter = httptest.NewRecorder()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := v.Generate(f, nil, &rw, httptest.NewRequest("GET", "/api/files/cat?path=/clip.mp4&thumbnail=true", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if _, err = jpeg.DecodeConfig(r); err != nil || c.hits.Load() != 1 {
+		t.Fatal("poster not reused")
+	}
+}
+
+func TestThumbQueueVersionAndReceiptReplay(t *testing.T) {
+	prev := lastRequest.Swap(0)
+	t.Cleanup(func() { lastRequest.Store(prev) })
+	store := testStore(t, t.TempDir(), diskBudget)
+	root := t.TempDir()
+	w := warmer{store: store, source: root}
+	path := filepath.Join(root, "album.jpg")
+	fixtureJPEG(t, path, 77)
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := f.Stat()
+	if err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	key := identity(f, "image/jpeg")
+	f.Close()
+	job := files.ThumbnailJob{ID: 1, Key: thumbName(7), Path: "album.jpg", Size: st.Size(), Modified: st.ModTime().UnixMilli()}
+	check := func(state string) {
+		t.Helper()
+		got, err := w.process(job, store.generation.Load())
+		if got != state || err != nil {
+			t.Fatalf("want %s, got %q, %v", state, got, err)
+		}
+	}
+	check("retry")
+	if store.has(key) || store.has(job.Key) {
+		t.Fatal("stale version was cached")
+	}
+	job.Key = key
+	check("ready")
+	// A lost ACK must not cause any access to the library on replay.
+	w.source = filepath.Join(root, "does-not-exist")
+	check("ready")
+	if store.warm.generated.Load() != 1 || !store.has(key) {
+		t.Fatal("generated twice")
+	}
+	job.Remove = true
+	job.Key = "../" + key
+	if _, err = w.process(job, store.generation.Load()); err == nil || !store.has(key) {
+		t.Fatal("invalid removal")
+	}
+	job.Key = key
+	check("removed")
+	check("removed")
+	if store.has(key) {
+		t.Fatal("stale thumbnail left behind")
+	}
+	if _, err = os.Stat(path); err != nil {
+		t.Fatal("original lost")
+	}
+}
+
+type fakeQueue struct {
+	keys     []files.ThumbnailJob
+	batch    files.ThumbnailBatch
+	cursors  []int64
+	requests []bool
+	waits    []bool
+	done     []files.ThumbnailAck
+}
+
+func (q *fakeQueue) ReadyKeys(_ context.Context, after int64) ([]files.ThumbnailJob, error) {
+	q.cursors = append(q.cursors, after)
+	return q.keys[after:min(after+500, int64(len(q.keys)))], nil
+}
+
+func (q *fakeQueue) Work(_ context.Context, limited, wait bool) (files.ThumbnailBatch, error) {
+	q.requests = append(q.requests, limited)
+	q.waits = append(q.waits, wait)
+	return q.batch, nil
+}
+
+func (q *fakeQueue) Finish(_ context.Context, done []files.ThumbnailAck) error {
+	q.done = append(q.done, done...)
+	return nil
+}
+
+func TestThumbQueueIdleAndSpaceRecovery(t *testing.T) {
+	store := testStore(t, t.TempDir(), diskBudget)
+	q := &fakeQueue{}
+	for id := 1; id <= 501; id++ {
+		key := thumbName(id)
+		q.keys = append(q.keys, files.ThumbnailJob{ID: int64(id), Key: key})
+		// Populate the in-memory directory as loaded on startup.
+		if id != 501 {
+			store.add(record{name: key})
+		}
+	}
+	q.batch = files.ThumbnailBatch{Total: 502, Ready: 500, Failed: 1}
+	w := warmer{store: store, queue: q, source: filepath.Join(t.TempDir(), "unavailable")}
+	for range 2 {
+		if err := w.run(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !slices.Equal(q.cursors, []int64{0, 500}) || !slices.Equal(q.done, []files.ThumbnailAck{{ID: 501, State: "missing"}}) ||
+		store.warm.checked.Load() != 501 || store.writes.Load() != 0 {
+		t.Fatal("unexpected rescan, write or receipt", q.cursors, q.done)
+	}
+	// Even at the quota, expire keys first. Once space is free, resume work.
+	store.budget = 2 << 20
+	store.used = 1 << 20
+	store.entries[thumbName(1)].Value.(*record).cost = store.used
+	q.batch.Tasks = []files.ThumbnailJob{{ID: 502, Key: thumbName(1), Remove: true}}
+	if err := w.run(); err != nil || store.has(thumbName(1)) || store.used != 0 {
+		t.Fatal("cleanup", err)
+	}
+	q.batch.Tasks = nil
+	if err := w.run(); err != nil || !slices.Equal(q.requests, []bool{false, false, true, false}) || store.warm.limited.Load() != 0 {
+		t.Fatal("quota recovery", q.requests, err)
+	}
+	q.batch.Tasks = []files.ThumbnailJob{
+		{ID: 503, Key: thumbName(2), Path: "cached.JPG", Size: 1},
+		{ID: 504, Key: "../bad", Remove: true},
+	}
+	if err := w.run(); err == nil || !slices.Equal(q.done[1:], []files.ThumbnailAck{{ID: 502, State: "removed"}, {ID: 503, State: "ready"}}) {
+		t.Fatal("did not preserve successful partial batch", q.done, err)
+	}
+}
+
+func TestThumbDynamicBudget(t *testing.T) {
+	dir := t.TempDir()
+	hot, cold := thumbName(0), thumbName(1)
+	cache := testStore(t, dir, diskBudget)
+	if !cache.put(cold, []byte{1}, false) || !cache.put(hot, []byte{2}, false) {
+		t.Fatal("seed")
+	}
+	cache.dir.Close()
+	cache = testStore(t, dir, 0)
+	useStore(t, cache)
+	if !cache.limitPending() || cache.get(hot) == nil || cache.put(thumbName(3), []byte{3}, false) || cache.roomForWarm() {
+		t.Fatal("cache must serve existing entries read-only until the indexer replies")
+	}
+	q := &fakeQueue{batch: files.ThumbnailBatch{CacheGiB: 20}}
+	w := warmer{store: cache, queue: q}
+	if err := w.run(); err != nil || !slices.Equal(q.waits, []bool{false, true}) || !q.requests[0] ||
+		cache.limitPending() || cache.budget != 20<<30 {
+		t.Fatal("startup", err, q.requests, q.waits, cache.budget)
+	}
+	// Simulate many cold entries without writing a GiB of data.
+	cache.entries[cold].Value.(*record).cost += 1 << 30
+	cache.used += 1 << 30
+	q.batch.CacheGiB = 1
+	if err := w.run(); err != nil || cache.budget != 1<<30 || cache.used > cache.budget ||
+		cache.has(cold) || !cache.has(hot) || cache.evicted.Load() != 1 || w.reconciled {
+		t.Fatal("shrink", err, cache.budget, cache.used)
+	}
+	q.batch.CacheGiB = 3
+	if err := w.run(); err != nil || cache.budget != 3<<30 || !w.reconciled || cache.evicted.Load() != 1 || cache.writes.Load() != 0 {
+		t.Fatal("increase without preallocation", err)
+	}
+	for _, invalid := range []int{-1, 21} {
+		q.batch.CacheGiB = invalid
+		if err := w.run(); err == nil || cache.budget != 3<<30 || !cache.has(hot) {
+			t.Fatal("invalid limit", invalid)
+		}
+	}
+	var buf bytes.Buffer
+	writeThumbMetrics(&buf)
+	if !strings.Contains(buf.String(), "filestash_thumb_limit_bytes 3221225472\n") ||
+		!strings.Contains(buf.String(), "filestash_thumb_limit_pending 0\n") {
+		t.Fatal("budget diagnostics", buf.String())
+	}
+	legacy := testStore(t, t.TempDir(), 0)
+	if _, err := legacy.applyLimit(0); err != nil || legacy.budget != diskBudget {
+		t.Fatal("legacy budget", err)
+	}
+}
+
+func TestClearThumbnailsOnly(t *testing.T) {
+	dir := t.TempDir()
+	store := testStore(t, dir, diskBudget)
+	useStore(t, store)
+	v := &videos{posters: make(chan struct{}, 1), cache: []snapshot{{data: []byte{1}}}, bytes: 1}
+	old := thumbnailVideo.Swap(v)
+	oldPosters := posters.data
+	t.Cleanup(func() { thumbnailVideo.Store(old); posters.data = oldPosters })
+	photo, full := key{size: thumb}, key{size: screen}
+	cache[photo], cache[full] = []byte{1}, []byte{2, 3}
+	order, used = []key{photo, full}, 3
+	raw := fixtureJPEG(t, filepath.Join(t.TempDir(), "original.jpg"), 89)
+	for _, id := range []int{1, 2} {
+		if !store.put(thumbName(id), raw, false) {
+			t.Fatal("seed")
+		}
+	}
+	// A foreign file added after startup must never be deleted.
+	if err := store.dir.WriteFile("unrelated.jpg", raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	generation := store.generation.Load()
+	n, bytesFreed, err := ClearThumbnails()
+	if err != nil || n != 2 || bytesFreed != 2*int64(len(raw)+sha256.Size) || store.used != 0 ||
+		len(store.entries) != 0 || len(cache) != 1 || cache[full] == nil || used != 2 || len(v.cache) != 0 || v.bytes != 0 {
+		t.Fatal("cache clear", n, bytesFreed, err)
+	}
+	if got, err := store.dir.ReadFile("unrelated.jpg"); err != nil || !bytes.Equal(got, raw) {
+		t.Fatal("foreign file touched", err)
+	}
+	w := warmer{store: store, source: "unavailable"}
+	if got, err := w.process(files.ThumbnailJob{ID: 1, Key: thumbName(1), Path: "original.jpg", Size: 1}, generation); err != nil || got != "" {
+		t.Fatal("started work fetched before clear", got, err)
+	}
+	if n, freed, err := ClearThumbnails(); n != 0 || freed != 0 || err != nil {
+		t.Fatal("not idempotent", n, freed, err)
+	}
+	if !store.put(thumbName(3), raw, false) {
+		t.Fatal("interactive cache disabled by clear")
+	}
+}

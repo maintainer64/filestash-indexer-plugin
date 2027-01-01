@@ -1,0 +1,123 @@
+// Filestash library. AGPL-3.0.
+package files
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// New large groups move offsets as a scan progresses. Freeze the ordering on
+// the first page and check visibility again before serving each subsequent page.
+// No file contents, sessions or authorization decisions are cached.
+type duplicateSnapshot struct {
+	id      string
+	indexed int64
+	groups  []libraryCopies
+	extra   int64
+	created time.Time
+	cleanup cleanupTickets
+}
+
+var snapshots struct {
+	sync.Mutex
+	entries []*duplicateSnapshot
+}
+var snapshotGone = errors.New("refresh duplicate listing")
+
+func (s *duplicateSnapshot) page(offset, limit int) ([]libraryCopies, bool) {
+	end := min(offset+limit, len(s.groups))
+	return s.groups[min(offset, end):end], end < len(s.groups)
+}
+
+func snapshotID(s libraryReport) string {
+	return fmt.Sprintf("%d-%d-%d-%d", s.Indexed, s.Checked, s.Groups, s.Completed)
+}
+
+func getSnapshot(ctx context.Context, id string) (*duplicateSnapshot, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	snapshots.Lock()
+	defer snapshots.Unlock()
+	cached := func(key string) *duplicateSnapshot {
+		for _, s := range snapshots.entries {
+			if s.id == key && time.Since(s.created) < time.Hour {
+				return s
+			}
+		}
+		return nil
+	}
+	if id != "" {
+		s := cached(id)
+		if s == nil {
+			return nil, snapshotGone
+		}
+		// The indexer clears status when an administrator changes folders.
+		// Never expose old paths after that boundary. During the same initial
+		// scan, keep the ordering stable as additional groups become available.
+		var current *libraryReport
+		if err := libraryGet(ctx, "status", nil, &current); err != nil {
+			return nil, err
+		}
+		if current == nil || current.Indexed != s.indexed {
+			snapshots.entries = nil
+			return nil, snapshotGone
+		}
+		return s, nil
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		var start, end libraryReport
+		if err := libraryGet(ctx, "status", nil, &start); err != nil {
+			return nil, err
+		}
+		key := snapshotID(start)
+		if s := cached(key); s != nil {
+			return s, nil
+		}
+		groups := []libraryCopies{}
+		seen := make(map[string]bool)
+		// One entry per canonical relative path across this single storage root.
+		// Keep identically named files in different directory trees separate.
+		bytesLeft := 16 << 20
+		valid := true
+		for offset := 0; offset < start.Groups; offset += 500 {
+			var batch []libraryCopies
+			q := url.Values{"limit": {"500"}, "offset": {strconv.Itoa(offset)}}
+			if err := libraryGet(ctx, "duplicates", q, &batch); err != nil {
+				return nil, err
+			}
+			for _, g := range batch {
+				if len(g.Paths) < 2 || g.Bytes <= 0 {
+					valid = false
+				}
+				for _, p := range g.Paths {
+					name := strings.ToLower(p)
+					if seen[name] {
+						valid = false
+					}
+					seen[name] = true
+					bytesLeft -= len(p) + 64
+					if bytesLeft < 0 {
+						return nil, errors.New("duplicate catalog too large")
+					}
+				}
+				groups = append(groups, g)
+			}
+		}
+		if err := libraryGet(ctx, "status", nil, &end); err != nil {
+			return nil, err
+		}
+		if !valid || key != snapshotID(end) || len(groups) != start.Groups {
+			continue
+		}
+		s := &duplicateSnapshot{id: key, indexed: start.Indexed, groups: groups, extra: start.Extra, created: time.Now()}
+		snapshots.entries = append([]*duplicateSnapshot{s}, snapshots.entries[:min(3, len(snapshots.entries))]...)
+		return s, nil
+	}
+	return nil, errors.New("catalog changed during pagination")
+}
