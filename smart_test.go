@@ -187,11 +187,6 @@ func TestSmartInputValidation(t *testing.T) {
 	if err := smartAssets[smartDLL].check(strings.NewReader("invalid")); err == nil {
 		t.Fatal("unchecked DLL")
 	}
-	for _, p := range smartPrompts {
-		if len(p.ids) > 16 || p.ids[0] != 49406 || p.ids[len(p.ids)-1] != 49407 {
-			t.Fatal("bad prompt", p.label)
-		}
-	}
 	pts := []float64{38.2946, 51.6963, 73.5318, 51.5014, 56.0252, 71.7366, 41.5493, 92.3655, 70.7299, 92.2041}
 	warp, ok := alignSmartFace(pts)
 	if !ok || math.Abs(warp.a-1) > 1e-6 || math.Abs(warp.b) > 1e-6 {
@@ -237,7 +232,7 @@ func TestSmartRuntime(t *testing.T) {
 		}
 	}
 	cfg := c.smartSettings()
-	cfg.Semantic, cfg.Objects, cfg.Faces, cfg.Similar = true, true, true, true
+	cfg.Description, cfg.Faces, cfg.Similar = true, true, true
 	must(t, c.setSmartSettings(cfg))
 	createSample(t, c, job.Key)
 	smartAck(t, c, job)
@@ -254,16 +249,16 @@ func TestSmartRuntime(t *testing.T) {
 		t.Fatal(status)
 	}
 	var length int
-	must(t, c.db.QueryRow("SELECT length(vector) FROM smart_vectors").Scan(&length))
+	must(t, c.db.QueryRow("SELECT length(vector) FROM search_vectors").Scan(&length))
 	if length != 512*4 {
 		t.Fatal(length)
 	}
 	engine.close()
 	// Force the recognition network to execute even when the synthetic
 	// pattern contains no detectable face. Exercise unloading and reopening.
-	result, err := engine.ort.infer(dir, smartSface, []smartTensor{{name: "data", shape: []int64{1, 3, 112, 112}, pixels: make([]float32, 112*112*3)}}, []string{"fc1"})
+	result, err := engine.encodeFace(searchImagePattern(112, 112), smartWarp{a: 1})
 	must(t, err)
-	if len(result) != 1 || len(result[0]) != 128 {
+	if len(result) != faceDimensions || !(math.Abs(dotVector(result, result)-1) < 1e-5) {
 		t.Fatal("bad recognition output")
 	}
 }
@@ -355,5 +350,37 @@ func TestManualSample(t *testing.T) {
 	smartCall(t, c, "/v1/thumbnails/ack", "worker", cached, 200)
 	if s := smartCall(t, c, route, "admin", "", 200); s.Pending != 501 {
 		t.Fatal(s)
+	}
+}
+
+func TestManualUpgradeWithoutTags(t *testing.T) {
+	c, _, _ := smartFixture(t)
+	_, err := c.db.Exec(`
+ UPDATE smart_config SET data='{"interval_ms":2000,"idle_minutes":5,"objects":true,"semantic":true,"manual_only":true,"faces":true}';
+ INSERT INTO smart_modules VALUES('objects','old',1),('semantic','old',1);
+ INSERT INTO smart_jobs VALUES('first','faces','old','done'),('second','faces','old','pending'),('third','objects','old','pending');
+ `)
+	must(t, err)
+	must(t, c.initSmart())
+	cfg := c.smartSettings()
+	if !cfg.Faces || !cfg.ManualOnly || cfg.Description {
+		t.Fatal("unexpected opt-in", cfg)
+	}
+	var n int
+	must(t, c.db.QueryRow(`SELECT count(*) FROM smart_modules WHERE active=1 AND module IN ('objects','semantic')`).Scan(&n))
+	if n != 0 {
+		t.Fatal("legacy tag generator active")
+	}
+	must(t, c.db.QueryRow(`SELECT count(*) FROM smart_jobs WHERE (thumb='first' AND state='done' AND version='old') OR (thumb='second' AND state='pending' AND version=?)`, smartVersions["faces"]).Scan(&n))
+	if n != 2 {
+		t.Fatal("manual queue changed")
+	}
+	for _, module := range []string{"objects", "semantic"} {
+		if _, ok := smartFiles[module]; ok {
+			t.Fatal("retired download", module)
+		}
+		if _, err := newSmartEngine(c.smartDir).analyze(nil, module); err != badQuery {
+			t.Fatal("retired model", module)
+		}
 	}
 }

@@ -53,6 +53,7 @@ func run(args []string) error {
 	root := opts.String("root", "", "existing read-only library directory")
 	state := opts.String("state", "", "existing private directory outside the library")
 	tokenFile := opts.String("token-file", "", "private file with a random API token, required for serve")
+	photoTokenFile := opts.String("photo-search-token-file", "", "optional separate read-only Immich View ranking credential")
 	adminFile := opts.String("admin-token-file", "", "optional separate private token for Filestash admin requests")
 	port := opts.Int("port", 8335, "loopback API port")
 	metricsPort := opts.Int("metrics-port", 0, "optional loopback port for aggregate Prometheus metrics")
@@ -81,6 +82,9 @@ func run(args []string) error {
 	}
 	var token string
 	admin := adminAPI{mcpPort: *mcpPort, previews: *mcpCache != ""}
+	if args[0] != "serve" && *photoTokenFile != "" {
+		return errors.New("--photo-search-token-file requires serve")
+	}
 	if args[0] != "serve" && *adminFile != "" {
 		return errors.New("--admin-token-file requires serve")
 	}
@@ -100,6 +104,12 @@ func run(args []string) error {
 			admin.token, e = serviceSecret(source, *adminFile)
 			if e != nil || admin.token == token {
 				return errors.New("provide a separate valid --admin-token-file outside the library")
+			}
+		}
+		if *photoTokenFile != "" {
+			admin.photoToken, e = serviceSecret(source, *photoTokenFile)
+			if e != nil || admin.photoToken == token || admin.photoToken == admin.token {
+				return errors.New("provide a separate valid --photo-search-token-file outside the library")
 			}
 		}
 	}

@@ -2,7 +2,9 @@ package main
 
 import (
 	"cmp"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"io"
 	"maps"
 	"math"
@@ -11,18 +13,24 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Each login has its own cursors. Only retain identifiers and revisions here,
 // never copies of the library, media, serialized events or request bodies.
 type syncState struct {
-	mu          sync.Mutex
-	seq         uint64
-	user        User
-	userRev     uint64
-	known       map[string]syncEntry
-	removed     map[string]uint64
-	issued, ack map[string]uint64
+	mu               sync.Mutex
+	seq              uint64
+	user             User
+	userRev          uint64
+	known            map[string]syncEntry
+	removed          map[string]uint64
+	issued, ack      map[string]uint64
+	people           syncRecords[[32]byte]
+	faces            syncRecords[[4]uint16]
+	photoTime        int64
+	preferencesRev   uint64
+	preferencesFaces bool
 }
 
 type syncEntry struct {
@@ -42,7 +50,7 @@ type syncRequest struct {
 	Acks  []string `json:"acks"`
 }
 
-func (s *syncState) handle(w http.ResponseWriter, r *http.Request, assets []Asset, u User) {
+func (s *syncState) handle(w http.ResponseWriter, r *http.Request, assets []Asset, u User, indexes ...photoIndex) {
 	stream := r.URL.Path == "/api/sync/stream"
 	if !stream && r.URL.Path != "/api/sync/ack" {
 		http.NotFound(w, r)
@@ -68,7 +76,7 @@ func (s *syncState) handle(w http.ResponseWriter, r *http.Request, assets []Asse
 			http.Error(w, "missing sync types", http.StatusBadRequest)
 			return
 		}
-		plan := s.plan(req, assets, u)
+		plan := s.plan(req, assets, u, indexes...)
 		w.Header().Set("Content-Type", "application/jsonlines+json")
 		w.Header().Set("X-Accel-Buffering", "no")
 		plan.write(w, r, assets, u)
@@ -131,8 +139,12 @@ func (s *syncState) accept(acks []string) bool {
 	for kind, n := range next {
 		s.ack[kind] = max(s.ack[kind], n)
 	}
-	if n := next["AssetDeleteV1"]; n > 0 {
-		maps.DeleteFunc(s.removed, func(_ string, rev uint64) bool { return rev <= n })
+	for kind, removed := range map[string]map[string]uint64{
+		"AssetDeleteV1": s.removed, "PersonDeleteV1": s.people.removed, "AssetFaceDeleteV1": s.faces.removed,
+	} {
+		if n := next[kind]; n > 0 {
+			maps.DeleteFunc(removed, func(_ string, rev uint64) bool { return rev <= n })
+		}
 	}
 	return true
 }
@@ -152,12 +164,14 @@ type syncPlan struct {
 	removed                         []syncRemoval
 	changed                         []syncRevision
 	assetAfter, exifAfter, complete uint64
+	people, faces                   syncDelta
+	preferences                     *syncEvent
 }
 
 // The mobile client POSTs an ack for the final line of each batch *during*
 // the stream. Build a lightweight snapshot under lock, then release the lock
 // before writing to the network. Revisions survive reordering and retries.
-func (s *syncState) plan(req syncRequest, assets []Asset, u User) syncPlan {
+func (s *syncState) plan(req syncRequest, assets []Asset, u User, indexes ...photoIndex) syncPlan {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.ack == nil || req.Reset {
@@ -187,6 +201,22 @@ func (s *syncState) plan(req syncRequest, assets []Asset, u User) syncPlan {
 	}
 	if after := min(p.assetAfter, p.exifAfter); after != math.MaxUint64 {
 		s.track(&p, assets, after)
+	}
+	if len(indexes) > 0 {
+		s.trackPhotos(&p, req.Types, assets, u, indexes[0])
+		// The mobile people store reads minimumFaces from synced preferences.
+		const kind = "UserMetadataV1"
+		if slices.Contains(req.Types, kind) {
+			if s.preferencesRev < s.userRev || s.preferencesFaces != indexes[0].Faces {
+				s.seq++
+				s.preferencesRev, s.preferencesFaces = s.seq, indexes[0].Faces
+			}
+			if s.ack[kind] < s.preferencesRev {
+				s.issued[kind] = s.preferencesRev
+				data := map[string]any{"userId": u.ID, "key": "preferences", "value": mobilePreferences(s.preferencesFaces)}
+				p.preferences = &syncEvent{kind, data, syncAck(kind, s.preferencesRev)}
+			}
+		}
 	}
 	s.seq++
 	p.complete = s.seq
@@ -270,5 +300,165 @@ func (p syncPlan) write(w http.ResponseWriter, r *http.Request, assets []Asset, 
 			return
 		}
 	}
+	for _, delta := range []*syncDelta{&p.people, &p.faces} {
+		for _, d := range delta.removed {
+			if !send(syncEvent{delta.deleteKind, map[string]string{delta.deleteID: d.id}, syncAck(delta.deleteKind, d.rev)}) {
+				return
+			}
+		}
+		for _, change := range delta.changed {
+			if !send(syncEvent{delta.kind, change.data, syncAck(delta.kind, change.rev)}) {
+				return
+			}
+		}
+	}
+	if p.preferences != nil && !send(*p.preferences) {
+		return
+	}
 	send(syncEvent{"SyncCompleteV1", struct{}{}, syncAck("SyncCompleteV1", p.complete)})
+}
+
+// People and asset faces have independent checkpoints. Each device stores
+// only revisions and fingerprints, never names or thumbnail contents.
+type syncRecords[T comparable] struct {
+	known   map[string]syncRecord[T]
+	removed map[string]uint64
+}
+
+type syncRecord[T comparable] struct {
+	signature T
+	rev, seen uint64
+	updated   int64
+}
+
+type syncDelta struct {
+	kind, deleteKind, deleteID string
+	removed                    []syncRemoval
+	changed                    []syncUpdate
+}
+
+type syncUpdate struct {
+	rev  uint64
+	data any
+}
+
+func (rows *syncRecords[T]) observe(s *syncState, marker uint64, id string, signature T) syncRecord[T] {
+	if rows.known == nil {
+		rows.known = make(map[string]syncRecord[T])
+		rows.removed = make(map[string]uint64)
+	}
+	rec := rows.known[id]
+	if rec.rev == 0 || rec.signature != signature {
+		s.seq++
+		rec.rev, rec.signature, rec.updated = s.seq, signature, s.photoTime
+		delete(rows.removed, id)
+	}
+	rec.seen = marker
+	rows.known[id] = rec
+	return rec
+}
+
+func (rows *syncRecords[T]) finish(s *syncState, marker uint64, d *syncDelta) {
+	for id, rec := range rows.known {
+		if rec.seen != marker {
+			delete(rows.known, id)
+			s.seq++
+			rows.removed[id] = s.seq
+		}
+	}
+	for id, rev := range rows.removed {
+		d.removed = append(d.removed, syncRemoval{rev, id})
+		s.issued[d.deleteKind] = max(s.issued[d.deleteKind], rev)
+	}
+	// The app acknowledges only the last item per same-type batch.
+	slices.SortFunc(d.removed, func(a, b syncRemoval) int { return cmp.Compare(a.rev, b.rev) })
+	slices.SortFunc(d.changed, func(a, b syncUpdate) int { return cmp.Compare(a.rev, b.rev) })
+	if n := len(d.changed); n > 0 {
+		s.issued[d.kind] = max(s.issued[d.kind], d.changed[n-1].rev)
+	}
+}
+
+func photoFaceID(assetID, personID string) string {
+	id := sha256.Sum256([]byte("immich-view/asset-face\x00" + assetID + "\x00" + personID))
+	id[6] = id[6]&0xf | 0x40
+	id[8] = id[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:16])
+}
+
+func (s *syncState) trackPhotos(p *syncPlan, types []string, assets []Asset, u User, index photoIndex) {
+	people := slices.Contains(types, "PeopleV1")
+	if people {
+		p.people = syncDelta{kind: "PersonV1", deleteKind: "PersonDeleteV1", deleteID: "personId"}
+	}
+	for _, version := range []string{"V3", "V2"} {
+		if slices.Contains(types, "AssetFaces"+version) {
+			p.faces = syncDelta{kind: "AssetFace" + version, deleteKind: "AssetFaceDeleteV1", deleteID: "assetFaceId"}
+			break
+		}
+	}
+	if !people && p.faces.kind == "" {
+		return
+	}
+	s.seq++
+	marker := s.seq
+	// The mobile client keys its portrait cache by updatedAt in milliseconds.
+	// Keep that timestamp stable across retries, including a reordered list.
+	s.photoTime = max(s.photoTime+1, time.Now().UnixMilli())
+	type portrait struct {
+		name, assetID string
+		box           []float64
+	}
+	portraits := make(map[string]portrait)
+	if index.Faces && len(index.People) > 0 {
+		for i := range assets {
+			asset := &assets[i]
+			if asset.Upload.Hidden || asset.Kind != "IMAGE" {
+				continue
+			}
+			for _, face := range index.People[asset.ID] {
+				if !livePhotoID.MatchString(face.ID) {
+					continue
+				}
+				if people {
+					prev, seen := portraits[face.ID]
+					if !seen {
+						prev.name = face.Name
+					}
+					if betterPortrait(asset.ID, face.Box, prev.assetID, prev.box) {
+						prev.assetID, prev.box = asset.ID, face.Box
+					}
+					portraits[face.ID] = prev
+				}
+				if p.faces.kind != "" {
+					id := photoFaceID(asset.ID, face.ID)
+					if s.faces.known[id].seen == marker {
+						continue
+					}
+					box := syncFaceBox(face.Box)
+					rec := s.faces.observe(s, marker, id, box)
+					if rec.rev > s.ack[p.faces.kind] {
+						p.faces.changed = append(p.faces.changed, syncUpdate{rec.rev, syncAssetFace(id, asset.ID, face.ID, box)})
+					}
+				}
+			}
+		}
+	}
+	if people {
+		for id, portrait := range portraits {
+			cover := ""
+			if portrait.assetID != "" {
+				// Immich's faceAssetId references the asset-face row, not the media ID.
+				cover = photoFaceID(portrait.assetID, id)
+			}
+			signature := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%v\x00%s", u.ID, cover, syncFaceBox(portrait.box), portrait.name)))
+			rec := s.people.observe(s, marker, id, signature)
+			if rec.rev > s.ack[p.people.kind] {
+				p.people.changed = append(p.people.changed, syncUpdate{rec.rev, syncPerson(id, portrait.name, cover, u.ID, rec.updated)})
+			}
+		}
+		s.people.finish(s, marker, &p.people)
+	}
+	if p.faces.kind != "" {
+		s.faces.finish(s, marker, &p.faces)
+	}
 }

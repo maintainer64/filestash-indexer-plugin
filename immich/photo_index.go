@@ -1,0 +1,170 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+type photoFace struct {
+	ID, Name string
+	Box      []float64
+}
+
+type photoIndex struct {
+	Faces, Description bool
+	People             map[string][]photoFace
+	Rank               func(context.Context, string) (map[string]int, error)
+	RankAsset          func(context.Context, string) (map[string]int, error)
+}
+
+// A separate, opt-in credential enables the shared index. There is no
+// network discovery, environment proxy or redirect to an arbitrary host.
+type rankingClient struct {
+	catalog       *catalogReader
+	key, endpoint string
+	http          *http.Client
+}
+
+func newRankingClient(c *catalogReader, path string, port int) (*rankingClient, error) {
+	if !filepath.IsAbs(path) || port < 1 || port > 65535 {
+		return nil, os.ErrInvalid
+	}
+	canonical, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range []string{c.root.Name(), c.thumbs.Name()} {
+		rel, e := filepath.Rel(strings.ToLower(p), strings.ToLower(canonical))
+		if e == nil && filepath.IsLocal(rel) {
+			return nil, os.ErrInvalid
+		}
+	}
+	token, err := readAdminToken(path)
+	if err != nil {
+		return nil, err
+	}
+	return &rankingClient{
+		catalog: c, key: token, endpoint: fmt.Sprintf("http://127.0.0.1:%d/v1/photo-search", port),
+		http: &http.Client{
+			Timeout: 14 * time.Second, Transport: &http.Transport{MaxConnsPerHost: 4, IdleConnTimeout: 30 * time.Second},
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+	}, nil
+}
+
+func (c *rankingClient) enabled(ctx context.Context) (photoIndex, error) {
+	if c == nil {
+		return photoIndex{}, nil
+	}
+	var cfg photoIndex
+	err := c.catalog.db.QueryRowContext(ctx, `SELECT coalesce(json_extract(data,'$.description'),0),coalesce(json_extract(data,'$.faces'),0)
+ FROM smart_config WHERE id=1`).Scan(&cfg.Description, &cfg.Faces)
+	return cfg, err
+}
+
+// Only join the current catalog's visible photo versions. A hidden identity,
+// deleted photograph, pending move or unattached legacy signature gives no face.
+func (c *rankingClient) forSnapshot(ctx context.Context, s viewSnapshot) (photoIndex, error) {
+	cfg, err := c.enabled(ctx)
+	if err != nil || c == nil {
+		return cfg, err
+	}
+	if cfg.Description {
+		cfg.Rank = func(ctx context.Context, q string) (map[string]int, error) { return c.rank(ctx, s, q, "") }
+		cfg.RankAsset = func(ctx context.Context, id string) (map[string]int, error) {
+			i, ok := s.lookup[id]
+			if !ok || s.items[i].Upload.Hidden || s.items[i].Kind != "IMAGE" {
+				return nil, nil
+			}
+			key, e := c.catalog.current(ctx, s.items[i])
+			if e != nil || !catalogThumbKey.MatchString(key) {
+				return nil, nil
+			}
+			return c.rank(ctx, s, "", key)
+		}
+	}
+	if !cfg.Faces {
+		return cfg, nil
+	}
+	rows, err := c.catalog.db.QueryContext(ctx, `
+ SELECT f.path,f.stamp,p.id,p.name,b.box FROM (`+catalogSelect+`) f
+ JOIN smart_faces x ON f.thumb=x.thumb JOIN smart_people p ON x.person=p.id
+ JOIN smart_boxes b ON b.thumb=x.thumb AND b.n=x.n
+ WHERE f.kind='photo' AND f.thumb<>'' AND p.ignored=0 AND
+ EXISTS(SELECT 1 FROM smart_config WHERE id=1 AND json_extract(data,'$.faces')=1)
+ ORDER BY f.path,x.n`, c.catalog.root.Name())
+	if err != nil {
+		return photoIndex{}, err
+	}
+	defer rows.Close()
+	cfg.People = make(map[string][]photoFace)
+	for rows.Next() {
+		var a Asset
+		var id int64
+		var name, raw string
+		if err := rows.Scan(&a.Path, &a.Stamp, &id, &name, &raw); err != nil {
+			return photoIndex{}, err
+		}
+		c.catalog.identify(&a)
+		i, ok := s.lookup[a.ID]
+		if !ok || s.items[i].Upload.Hidden || s.items[i].Kind != "IMAGE" || id <= 0 {
+			continue
+		}
+		var box []float64
+		if json.Unmarshal([]byte(raw), &box) != nil || !validFaceBox(box) {
+			continue
+		}
+		h := sha256.Sum256([]byte(fmt.Sprintf("immich-view/person\x00%s\x00%d", c.catalog.root.Name(), id)))
+		h[6] = h[6]&15 | 0x40
+		h[8] = h[8]&63 | 0x80
+		pid := fmt.Sprintf("%x-%x-%x-%x-%x", h[:4], h[4:6], h[6:8], h[8:10], h[10:16])
+		cfg.People[a.ID] = append(cfg.People[a.ID], photoFace{ID: pid, Name: name, Box: box})
+	}
+	return cfg, rows.Err()
+}
+
+// The indexer uses the same ranking function as Filestash. Intersect its
+// ordered, version-bound UUIDs with this device's snapshot before paging.
+func (c *rankingClient) rank(ctx context.Context, s viewSnapshot, query, reference string) (map[string]int, error) {
+	body, err := json.Marshal(map[string]string{"q": query, "reference": reference})
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.key)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	expected := fmt.Sprintf("%x", sha256.Sum256([]byte(c.catalog.root.Name())))
+	if resp.StatusCode != 200 || resp.Header.Get("X-Indexer-Root-SHA256") != expected {
+		return nil, errors.New("unavailable or mismatched photo index")
+	}
+	var ids []string
+	dec := json.NewDecoder(io.LimitReader(resp.Body, 4<<20))
+	if dec.Decode(&ids) != nil || ids == nil || len(ids) > 100000 || dec.Decode(new(any)) != io.EOF {
+		return nil, errors.New("invalid search results")
+	}
+	ranks := make(map[string]int, len(ids))
+	for pos, id := range ids {
+		if i, ok := s.lookup[id]; ok && !s.items[i].Upload.Hidden {
+			ranks[id] = pos
+		}
+	}
+	return ranks, nil
+}

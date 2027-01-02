@@ -36,10 +36,10 @@ var libraryHTTP = &http.Client{
 // indexer storage types so vectors and internal keys cannot reach the UI.
 type librarySmart struct {
 	People []struct {
-		ID   int64  `json:"id"`
-		Name string `json:"name,omitempty"`
+		ID   int64     `json:"id"`
+		Name string    `json:"name,omitempty"`
+		Box  []float64 `json:"box,omitempty"`
 	} `json:"people,omitempty"`
-	Tags     []string `json:"tags,omitempty"`
 	City     string   `json:"city,omitempty"`
 	Country  string   `json:"country,omitempty"`
 	Camera   string   `json:"camera,omitempty"`
@@ -175,7 +175,13 @@ func libraryVisible(ctx *App, p string, size, mtime int64) bool {
 // A similarity seed must be readable by the same session as the results.
 // Filter values are data, never endpoint names, raw SQLite or paths to open.
 func librarySmartFilters(ctx *App, query, q url.Values) bool {
-	for _, name := range []string{"smart", "place", "person", "person_name", "similar"} {
+	if values, ok := query["people"]; ok {
+		if len(values) != 1 || values[0] != "1" {
+			return false
+		}
+		q.Set("people", "1")
+	}
+	for _, name := range []string{"q", "place", "person", "person_name", "similar"} {
 		value := query.Get(name)
 		if len(query[name]) > 1 || !utf8.ValidString(value) || strings.ContainsAny(value, "\x00\r\n") {
 			return false
@@ -184,8 +190,8 @@ func librarySmartFilters(ctx *App, query, q url.Values) bool {
 			continue
 		}
 		switch name {
-		case "smart":
-			if len(value) > 512 || len(strings.Fields(value)) > 8 {
+		case "q":
+			if len(value) > 512 {
 				return false
 			}
 		case "person_name":
@@ -272,6 +278,11 @@ func FileLibrary(ctx *App, w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	query := r.URL.Query()
+	// A removed filter must never silently broaden the search.
+	if query.Has("smart") {
+		SendErrorResult(w, NewError("Use q instead of smart", http.StatusBadRequest))
+		return
+	}
 	mode := query.Get("mode")
 	q := url.Values{}
 	var out any
@@ -310,10 +321,10 @@ func FileLibrary(ctx *App, w http.ResponseWriter, r *http.Request) {
 			if live {
 				q.Set("live", "1")
 			}
-			for _, name := range []string{"kind", "folder", "sort", "order", "recursive", "q"} {
+			for _, name := range []string{"kind", "folder", "sort", "order", "recursive"} {
 				q.Set(name, query.Get(name))
 			}
-			if len(q.Get("q")) > 512 || len(q.Get("folder")) > 4096 || !libraryPeriod(query, q) || !librarySmartFilters(ctx, query, q) {
+			if len(q.Get("folder")) > 4096 || !libraryPeriod(query, q) || !librarySmartFilters(ctx, query, q) {
 				SendErrorResult(w, ErrNotValid)
 				return
 			}
@@ -321,12 +332,15 @@ func FileLibrary(ctx *App, w http.ResponseWriter, r *http.Request) {
 			// are known. An upload may replace a metadata match on another page.
 			collapse := live && (q.Get("kind") == "" || q.Get("kind") == "all") &&
 				strings.TrimSpace(q.Get("q")) == "" && q.Get("from") == "" && q.Get("until") == "" &&
-				!q.Has("smart") && !q.Has("place") && !q.Has("person") && !q.Has("person_name") && !q.Has("similar")
+				!q.Has("place") && !q.Has("people") && !q.Has("person") && !q.Has("person_name") && !q.Has("similar")
 			if collapse {
 				q.Set("companions", "1")
 			}
 			q.Set("limit", strconv.Itoa(limit+1))
 			var rows []libraryRow
+			if query.Get("directory_search") == "1" {
+				mode = "directory-search"
+			}
 			err = libraryGet(r.Context(), mode, q, &rows)
 			if err != nil {
 				break

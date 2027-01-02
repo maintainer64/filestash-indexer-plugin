@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"modernc.org/sqlite"
 )
@@ -75,7 +76,16 @@ func (c *catalog) list(ctx context.Context, q url.Values) (any, error) {
 func (c *catalog) filePage(ctx context.Context, q url.Values, scope string) ([]file, error) {
 	// Scoped MCP queries always return ordinary files, never companion paths or stamps.
 	grant, _ := ctx.Value(grantContextKey{}).(mcpGrant)
-	return c.queryPage(ctx, q, scope, false, smartForGrant(c.smartSettings(), grant))
+	rows, err := c.queryPage(ctx, q, scope, false, smartForGrant(c.smartSettings(), grant))
+	// Face rectangles belong only to the local Filestash viewer.
+	for _, f := range rows {
+		if f.Smart != nil {
+			for i := range f.Smart.People {
+				f.Smart.People[i].Box = nil
+			}
+		}
+	}
+	return rows, err
 }
 
 type motionFile struct {
@@ -150,7 +160,12 @@ func (c *catalog) queryPage(ctx context.Context, q url.Values, scope string, liv
 	default:
 		return nil, badQuery
 	}
-	if term := strings.TrimSpace(q.Get("q")); term != "" {
+	term := strings.TrimSpace(q.Get("q"))
+	if len(term) > 1024 || !utf8.ValidString(term) || strings.ContainsRune(term, 0) {
+		return nil, badQuery
+	}
+	ranked := term != "" && (smart.Faces || smart.Places || smart.Description)
+	if term != "" && !ranked {
 		if scope == "" {
 			condition += " AND instr(folded,?)>0"
 		} else {
@@ -194,6 +209,9 @@ func (c *catalog) queryPage(ctx context.Context, q url.Values, scope string, liv
 	}
 	condition += filters
 	args = append(args, bind...)
+	if ranked {
+		args = append(args, descriptionCutoff)
+	}
 	args = append(args, limit, offset)
 	fields := "path,kind,size,created,modified"
 	projection := smartProjection(smart)
@@ -215,6 +233,18 @@ func (c *catalog) queryPage(ctx context.Context, q url.Values, scope string, liv
 	}
 	sorting := " ORDER BY " + order + " " + dir + ",path"
 	query := "SELECT " + fields + " FROM files WHERE " + condition + sorting + " LIMIT ? OFFSET ?"
+	if ranked {
+		score, params := c.queryRank(ctx, term, scope, smart, false)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		args = append(params, args...)
+		fields += ",relevance"
+		sorting = " ORDER BY relevance DESC," + order + " " + dir + ",path"
+		// Compute a score once per eligible row, before LIMIT and any Live
+		// Photo joins. A word can match several sources but each path occurs once.
+		query = "WITH scored AS MATERIALIZED (SELECT " + strings.TrimSuffix(fields, ",relevance") + "," + score + " AS relevance FROM files WHERE " + condition + ") SELECT " + fields + " FROM scored WHERE relevance>=?" + sorting + " LIMIT ? OFFSET ?"
+	}
 	if live {
 		fields += ",coalesce(m.video,''),coalesce(m.bytes,0),coalesce(m.mtime,0)"
 		join := " LEFT JOIN pairs m ON m.photo=f.path"
@@ -246,7 +276,14 @@ func (c *catalog) queryPage(ctx context.Context, q url.Values, scope string, liv
 			columns = append(columns, &v.thumb)
 		}
 		if live {
-			columns = append(columns, &v.stamp, &motion.Path, &motion.Size, &motion.Modified)
+			columns = append(columns, &v.stamp)
+		}
+		var relevance float64
+		if ranked {
+			columns = append(columns, &relevance)
+		}
+		if live {
+			columns = append(columns, &motion.Path, &motion.Size, &motion.Modified)
 		}
 		if companions {
 			columns = append(columns, &still.Path, &still.Size, &still.Modified)
@@ -327,6 +364,10 @@ func (c *catalog) api(token string, admin adminAPI) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if r.URL.Path == "/v1/photo-search" {
+			c.photoSearch(w, r, admin.photoToken)
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, "/v1/admin/") {
 			admin.handle(c, w, r)
 			return
@@ -372,6 +413,8 @@ func (c *catalog) api(token string, admin adminAPI) http.Handler {
 				return
 			}
 			out, err = c.ack(ctx, r)
+		case "/v1/directory-search":
+			out, err = c.directorySearch(ctx, r.URL.Query())
 		case "/v1/files":
 			out, err = c.list(ctx, r.URL.Query())
 		case "/v1/duplicates":
@@ -380,7 +423,7 @@ func (c *catalog) api(token string, admin adminAPI) http.Handler {
 			var raw string
 			config := c.smartSettings()
 			filters, _ := json.Marshal(map[string]bool{
-				"smart": config.Semantic || config.Objects, "person": config.Faces,
+				"description": config.Description, "person": config.Faces,
 				"place": config.EXIF && config.Places, "similar": config.Similar,
 			})
 			err = c.db.QueryRowContext(ctx, `SELECT coalesce(json_set(report,'$.smart',json(?),'$.smart_filters',json(?)),'null') FROM library`, strconv.FormatBool(config.enabled()), string(filters)).Scan(&raw)

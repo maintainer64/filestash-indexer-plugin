@@ -36,9 +36,10 @@ func serviceSecret(source, path string) (string, error) {
 // These routes have their own opt-in credential. Neither the ordinary
 // feed/worker credential nor a scoped MCP grant can issue grants.
 type adminAPI struct {
-	token    string
-	mcpPort  int
-	previews bool
+	photoToken string
+	token      string
+	mcpPort    int
+	previews   bool
 }
 
 func (a adminAPI) handle(c *catalog, w http.ResponseWriter, r *http.Request) {

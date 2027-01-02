@@ -12,14 +12,13 @@ const smartModules = [
     ["exif", tr("Capture time and camera", "Дата съёмки и камера"), "EXIF"],
     ["places", tr("GPS and nearest town", "GPS и ближайший город"), "GeoNames"],
     ["similar", tr("Similar photos", "Похожие фотографии"), "pHash"],
-    ["faces", tr("People", "Группировка лиц"), "YuNet + SFace"],
-    ["objects", tr("Objects", "Предметы"), "NanoDet"],
-    ["semantic", tr("Scene search", "Поиск по сюжету"), "TinyCLIP"],
+    ["faces", tr("People", "Группировка лиц"), "YuNet + AuraFace · 261 MB"],
+    ["description", tr("Search by description", "Поиск по описанию"), "Multilingual CLIP · 227 MB"],
 ];
 const smartPermissions = [
     ["faces", tr("People and face groups", "Люди и группы лиц")],
     ["locations", tr("EXIF, places and precise GPS coordinates", "EXIF, места и точные GPS-координаты")],
-    ["semantic", tr("Tags and visual search", "Метки и поиск по содержимому")],
+    ["semantic", tr("Search by description and find similar photos", "Поиск по описанию и похожие фотографии")],
 ];
 const checkbox = (key, title) => `<label class="permission"><span class="component_checkbox"><input name="${key}" type="checkbox" autocomplete="off"><span></span></span>${title}</label>`;
 const smartForm = `
@@ -32,8 +31,9 @@ const smartForm = `
                 <small>${tr("Models use only cached thumbnails. EXIF collection requires the Windows preview integration.", "Модели обрабатывают только готовые миниатюры. Для сбора EXIF нужна интеграция миниатюр Windows.")}</small>
                 <small>${tr("People and coordinates are visible to users with access to the photos.", "Люди и координаты видны пользователям с доступом к фотографиям.")}</small>
                 <small>${tr("Download models separately. The first one also installs ONNX Runtime.", "Модели скачиваются отдельно. Вместе с первой устанавливается ONNX Runtime.")}</small>
+                <small>${tr("Enter a description in the search bar. Select a person in photo details to see other photos of them.", "Введите описание в общей строке поиска. Выбор человека в сведениях о снимке покажет фотографии с ним.")}</small>
                 <small hidden data-cache-warning>${tr("To analyze thumbnails, start the indexer with", "Для анализа миниатюр запустите индексатор с")} <code>--smart-cache</code> ${tr("or", "или")} <code>--mcp-cache</code>.</small>
-                <small hidden data-inference-warning>${tr("Models for people, objects and scenes require a Windows x64 indexer.", "Для анализа лиц, предметов и сюжетов нужен индексатор Windows x64.")}</small>
+                <small hidden data-inference-warning>${tr("Face grouping and search by description require a Windows x64 indexer.", "Для группировки лиц и поиска по описанию нужен индексатор Windows x64.")}</small>
                 ${smartModules.map(([key, title, model]) => `
                     <div class="operation">
                         <div>${checkbox(key, title)}<small>${model}</small></div>

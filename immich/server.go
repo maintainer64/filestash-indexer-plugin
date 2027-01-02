@@ -11,6 +11,7 @@ import (
 )
 
 type viewServer struct {
+	photos  *rankingClient
 	db      Library
 	uploads *uploadStore
 	auth    *authStore
@@ -22,6 +23,7 @@ type viewServer struct {
 }
 
 type viewSnapshot struct {
+	photos       photoIndex
 	receiptPairs []livePair
 	items        []Asset
 	lookup       map[string]int
@@ -61,6 +63,10 @@ func (v *viewServer) snapshot(ctx context.Context, mediaID string) (viewSnapshot
 	}
 	s := viewSnapshot{items: items, lookup: ids}
 	s.linkLivePhotos()
+	s.photos, err = v.photos.forSnapshot(ctx, s)
+	if err != nil {
+		return viewSnapshot{}, err
+	}
 	v.cache, v.version, v.loaded = s, version, time.Now()
 	return s, nil
 }
@@ -70,7 +76,7 @@ func allowed(method, path string) bool {
 		return true
 	case "POST":
 		switch path {
-		case "/api/oauth/authorize", "/api/oauth/callback", "/api/auth/validateToken", "/api/auth/logout", "/api/sync/ack", "/api/sync/stream", "/api/search/metadata":
+		case "/api/oauth/authorize", "/api/oauth/callback", "/api/auth/validateToken", "/api/auth/logout", "/api/sync/ack", "/api/sync/stream", "/api/search/metadata", "/api/search/smart":
 			return true
 		}
 	case "DELETE":
@@ -117,7 +123,12 @@ func (v *viewServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		mobileResponse(w, r, map[string][]string{"image": uploadImages, "video": uploadVideos, "sidecar": {}})
 		return
 	}
-	if publicMobile(w, r, origin) {
+	var idx photoIndex
+	if path == "/api/server/features" {
+		// Public probes need just two feature flags and no asset information.
+		idx, _ = v.photos.enabled(r.Context())
+	}
+	if publicMobile(w, r, origin, idx) {
 		return
 	}
 	if r.Method == "POST" {
@@ -150,19 +161,27 @@ func (v *viewServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var items []Asset
-	if r.Method == http.MethodPost && (path == "/api/sync/stream" || path == "/api/search/metadata") || path == "/api/assets/statistics" {
+	if path == "/api/users/me/preferences" {
+		idx, _ = v.photos.enabled(r.Context())
+	}
+	people := path == "/api/people" || path == "/api/search/person" || strings.HasPrefix(path, "/api/people/")
+	if r.Method == http.MethodPost && (path == "/api/sync/stream" || path == "/api/search/metadata" || path == "/api/search/smart") || path == "/api/assets/statistics" || people {
 		snapshot, err := v.snapshot(r.Context(), "")
 		if err != nil {
 			reject(w, 503)
 			return
 		}
 		items = snapshot.items
+		idx = snapshot.photos
+		if people && v.servePeople(w, r, snapshot, s.u, idx) {
+			return
+		}
 		if path == "/api/sync/stream" {
-			s.sync.handle(w, r, items, s.u)
+			s.sync.handle(w, r, items, s.u, idx)
 			return
 		}
 	}
-	if privateMobile(w, r, items, s.u) {
+	if privateMobile(w, r, items, s.u, idx) {
 		return
 	}
 	// Preserve HEAD through ServeContent. Treating a metadata probe as
@@ -196,7 +215,9 @@ func (v *viewServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		switch op {
 		case "":
-			mobileResponse(w, r, assetDTO(a, s.u))
+			dto := assetDTO(a, s.u)
+			dto["people"] = assetPeopleDTO(a, snapshot.photos)
+			mobileResponse(w, r, dto)
 			return
 		case "thumbnail":
 			b, err := v.db.Thumbnail(r.Context(), a)

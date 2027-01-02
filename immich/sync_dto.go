@@ -1,5 +1,10 @@
 package main
 
+import (
+	"math"
+	"time"
+)
+
 func syncProfile(u User, kind string) map[string]any {
 	user := map[string]any{
 		"id": u.ID, "name": u.Name, "email": u.Email, "avatarColor": "primary",
@@ -80,4 +85,52 @@ func assetDTO(a Asset, u User) map[string]any {
 	delete(exif, "profileDescription")
 	dto["exifInfo"] = exif
 	return dto
+}
+
+// Immich stores integer face rectangles in the coordinate system given by
+// imageWidth/Height. Map normalized boxes onto a fixed grid without opening
+// originals. An older face can be linked even if it has no saved rectangle.
+const syncFaceScale = 10000
+
+func syncFaceBox(box []float64) [4]uint16 {
+	if !validFaceBox(box) {
+		return [4]uint16{}
+	}
+	scale := func(v float64) uint16 { return uint16(math.Round(min(1.0, max(0.0, v)) * syncFaceScale)) }
+	x1, y1 := min(syncFaceScale-1, scale(box[0])), min(syncFaceScale-1, scale(box[1]))
+	return [4]uint16{x1, y1, max(x1+1, scale(box[0]+box[2])), max(y1+1, scale(box[1]+box[3]))}
+}
+
+type syncAssetFaceDTO struct {
+	ID          string     `json:"id"`
+	AssetID     string     `json:"assetId"`
+	PersonID    string     `json:"personId"`
+	ImageWidth  int        `json:"imageWidth"`
+	ImageHeight int        `json:"imageHeight"`
+	X1          uint16     `json:"boundingBoxX1"`
+	Y1          uint16     `json:"boundingBoxY1"`
+	X2          uint16     `json:"boundingBoxX2"`
+	Y2          uint16     `json:"boundingBoxY2"`
+	SourceType  string     `json:"sourceType"`
+	Visible     bool       `json:"isVisible"`
+	DeletedAt   *time.Time `json:"deletedAt"`
+}
+
+func syncAssetFace(id, assetID, personID string, box [4]uint16) syncAssetFaceDTO {
+	return syncAssetFaceDTO{
+		ID: id, AssetID: assetID, PersonID: personID, ImageWidth: syncFaceScale, ImageHeight: syncFaceScale,
+		X1: box[0], Y1: box[1], X2: box[2], Y2: box[3], SourceType: "machine-learning", Visible: true,
+	}
+}
+
+func syncPerson(id, name, cover, owner string, updated int64) map[string]any {
+	var face any
+	if cover != "" {
+		face = cover
+	}
+	return map[string]any{
+		"id": id, "ownerId": owner, "name": name, "faceAssetId": face,
+		"createdAt": mobileProfileDate, "updatedAt": time.UnixMilli(updated).UTC(),
+		"birthDate": nil, "isHidden": false, "isFavorite": false, "color": nil,
+	}
 }

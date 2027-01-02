@@ -152,7 +152,7 @@ func (l *library) allowed(ctx *App) bool {
 
 func (l *library) get(ctx context.Context, endpoint string, q url.Values, dest any) error {
 	switch endpoint {
-	case "status", "files", "duplicates":
+	case "status", "files", "duplicates", "directory-search":
 	default:
 		return errors.New("unknown indexer endpoint")
 	}

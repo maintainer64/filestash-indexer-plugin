@@ -19,24 +19,34 @@ func TestLibrarySmartAccess(t *testing.T) {
 	l.client.Transport = catalogTransport(func(r *http.Request) (*http.Response, error) {
 		calls++
 		q := r.URL.Query()
-		if r.URL.Path != "/v1/files" || q.Get("similar") != "photo.jpg" || q.Get("person_name") != "Мария" || q.Get("smart") != "пляж" || q.Has("raw") {
+		if r.URL.Path != "/v1/files" || q.Get("similar") != "photo.jpg" || q.Get("person_name") != "Мария" ||
+			q.Get("people") != "1" || q.Get("q") != "пляж" || q.Has("smart") || q.Has("raw") {
 			t.Fatal("invalid filters", q)
 		}
-		return mockResponse(`[{"path":"photo.jpg","bytes":3,"smart":{"people":[{"id":1,"name":"Мария","vector":"private"}],"city":"Стамбул","lon":0}},{"path":"missing.jpg","bytes":3,"smart":{"city":"secret"}}]`, l.rootDigest), nil
+		return mockResponse(`[{"path":"photo.jpg","bytes":3,"smart":{"tags":["private"],"people":[{"id":1,"name":"Мария","box":[0,0,0.25,0.25],"vector":"private"}],"city":"Стамбул","lon":0}},{"path":"missing.jpg","bytes":3,"smart":{"city":"secret"}}]`, l.rootDigest), nil
 	})
 	request := func(query string) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
 		l.handle(app, w, httptest.NewRequest(http.MethodGet, "/api/files/library?mode=files&"+query, nil))
 		return w
 	}
-	for _, query := range []string{"similar=missing.jpg", "similar=..%2Fphoto.jpg", "person=0", "smart=x&smart=y", "place=%00", "person_name=%00", "share=foo&smart=x"} {
+	for _, query := range []string{
+		"people=0", "people=2", "people=", "people=true", "people=1&people=1",
+		"similar=missing.jpg", "similar=..%2Fphoto.jpg", "person=0", "q=x&q=y", "q=%00", "q=" + strings.Repeat("x", 513), "place=%00", "person_name=%00", "share=foo&q=x",
+	} {
 		if request(query).Code == 200 || calls > 0 {
 			t.Fatal("unsafe query", query)
 		}
 	}
-	res := request("similar=photo.jpg&person_name=Мария&smart=пляж&raw=true")
+	for _, query := range []string{"smart=x", "smart=", "q=test&smart=x"} {
+		if request(query).Code != http.StatusBadRequest || calls > 0 {
+			t.Fatal("obsolete filter must return 400", query)
+		}
+	}
+	res := request("people=1&similar=photo.jpg&person_name=Мария&q=пляж&raw=true")
 	data := res.Body.String()
-	if calls != 1 || res.Code != 200 || !strings.Contains(data, "Мария") || !strings.Contains(data, "Стамбул") || !strings.Contains(data, `"lon":0`) || strings.Contains(data, "private") || strings.Contains(data, "secret") {
+	if calls != 1 || res.Code != 200 || !strings.Contains(data, "Мария") || !strings.Contains(data, "Стамбул") || !strings.Contains(data, `"lon":0`) ||
+		!strings.Contains(data, `"box":[0,0,0.25,0.25]`) || strings.Contains(data, "private") || strings.Contains(data, "secret") {
 		t.Fatal("metadata leak or omission", data)
 	}
 }

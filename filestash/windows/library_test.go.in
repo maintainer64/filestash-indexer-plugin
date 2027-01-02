@@ -398,8 +398,9 @@ func TestLibrarySmart(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, in := range []string{
+		"people=0", "people=2", "people=", "people=true", "people=1&people=1",
 		"person=0", "person=-4", "person=9007199254740992", "place=city&place=other",
-		"person_name=" + strings.Repeat("я", 65), "place=" + strings.Repeat("x", 257), "smart=A+B+C+D+E+F+G+H+I", "smart=%00",
+		"person_name=" + strings.Repeat("я", 65), "place=" + strings.Repeat("x", 257), "q=x&q=y", "q=%00", "q=" + strings.Repeat("x", 513),
 		"similar=..%2Fsource.jpg", "similar=missing.jpg", "similar=%2Fsource.jpg",
 	} {
 		q, _ := url.ParseQuery(in)
@@ -407,9 +408,9 @@ func TestLibrarySmart(t *testing.T) {
 			t.Fatal("invalid smart filter", in)
 		}
 	}
-	src := url.Values{"smart": {"кошка"}, "place": {"Стамбул"}, "person_name": {"Маша"}, "person": {"16"}, "similar": {"source.jpg"}, "token": {"bad"}}
+	src := url.Values{"people": {"1"}, "q": {"кошка"}, "place": {"Стамбул"}, "person_name": {"Маша"}, "person": {"16"}, "similar": {"source.jpg"}, "token": {"bad"}}
 	q := url.Values{}
-	if !librarySmartFilters(ctx, src, q) || q.Get("person") != "16" || q.Get("person_name") != "Маша" || q.Get("similar") != "source.jpg" || q.Get("smart") != "кошка" || q.Get("place") != "Стамбул" || q.Has("token") {
+	if !librarySmartFilters(ctx, src, q) || q.Get("people") != "1" || q.Get("person") != "16" || q.Get("person_name") != "Маша" || q.Get("similar") != "source.jpg" || q.Get("q") != "кошка" || q.Get("place") != "Стамбул" || q.Has("token") {
 		t.Fatal("smart filter", q)
 	}
 
@@ -422,17 +423,28 @@ func TestLibrarySmart(t *testing.T) {
 	var calls int
 	libraryHTTP = &http.Client{Transport: catalogTransport(func(r *http.Request) (*http.Response, error) {
 		calls++
-		if r.URL.Path != "/v1/files" || r.URL.Query().Get("person") != "16" || r.URL.Query().Get("similar") != "source.jpg" || r.URL.Query().Has("companions") {
+		query := r.URL.Query()
+		if r.URL.Path != "/v1/files" || query.Get("q") != "кошка" || query.Has("smart") ||
+			query.Get("people") != "1" || query.Get("person") != "16" || query.Get("similar") != "source.jpg" || query.Has("companions") {
 			t.Fatal("unexpected smart page", r.URL)
 		}
-		data := `[{"path":"source.jpg","kind":"photo","bytes":2,"smart":{"city":"Стамбул","lat":0,"vector":"private","people":[{"id":16,"name":"A","internal":"private"}]}},{"path":"missing.jpg","bytes":4,"smart":{"city":"secret"}},{"path":"source.jpg","bytes":4,"smart":{"city":"stale"}}]`
+		data := `[{"path":"source.jpg","kind":"photo","bytes":2,"smart":{"tags":["private"],"city":"Стамбул","lat":0,"vector":"private","people":[{"id":16,"name":"A","box":[0,0,0.25,0.25],"internal":"private"}]}},{"path":"missing.jpg","bytes":4,"smart":{"city":"secret"}},{"path":"source.jpg","bytes":4,"smart":{"city":"stale"}}]`
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(data)), Header: http.Header{}}, nil
 	})}
+	for _, query := range []string{"smart=x", "smart=", "q=test&smart=x"} {
+		w := httptest.NewRecorder()
+		FileLibrary(ctx, w, httptest.NewRequest(http.MethodGet, "/api/files/library?mode=files&"+query, nil))
+		if w.Code != http.StatusBadRequest || calls > 0 {
+			t.Fatal("obsolete filter must return 400", query, w.Code)
+		}
+	}
 	path := "/api/files/library?mode=files&live=1&" + q.Encode()
 	w := httptest.NewRecorder()
 	FileLibrary(ctx, w, httptest.NewRequest(http.MethodGet, path, nil))
 	body := w.Body.String()
-	if calls != 1 || !strings.Contains(body, "Стамбул") || !strings.Contains(body, `"lat":0`) || !strings.Contains(body, `"id":16`) || strings.Contains(body, "private") || strings.Contains(body, "secret") || strings.Contains(body, "stale") {
+	if calls != 1 || !strings.Contains(body, "Стамбул") || !strings.Contains(body, `"lat":0`) ||
+		!strings.Contains(body, `"box":[0,0,0.25,0.25]`) || !strings.Contains(body, `"id":16`) ||
+		strings.Contains(body, "private") || strings.Contains(body, "secret") || strings.Contains(body, "stale") {
 		t.Fatal("metadata scope", body)
 	}
 	ctx.Share.Id = "public"

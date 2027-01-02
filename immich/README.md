@@ -1,8 +1,8 @@
 # Immich View
 
-Immich View is an independent Go service for browsing a shared photo and video library from the Immich iOS app. It implements a subset of the Immich 4.0.1 mobile API, including login, timeline sync, metadata search, previews, originals, video playback and optional uploads. There is no Immich web interface, album editing, deletion, face recognition or transcoding.
+Immich View is an independent Go service for browsing a shared photo and video library from the Immich iOS app. It implements a subset of the Immich 4.0.1 mobile API, including login, timeline sync, metadata search, previews, originals, video playback and optional uploads. There is no Immich web interface, album editing, deletion, face editing or transcoding.
 
-Run [Filestash Indexer](../README.md) separately on the same machine. It owns the SQLite catalog. Immich View reads that catalog directly and requires no indexer API token. The Filestash UI is optional.
+Run [Filestash Indexer](../README.md) separately on the same machine. It owns the SQLite catalog. Immich View reads that catalog directly and needs no indexer credential for basic browsing. For optional semantic search and People, see [shared photo search](#share-photo-search-and-people-with-filestash). The Filestash UI is optional.
 
 **Every account allowed to sign in to this OIDC client sees the same indexed media.** Restrict access at the provider before enabling the proxy. Filestash user permissions and MCP grants do not apply here. Start with a small test library and leave mobile backup off.
 
@@ -39,6 +39,18 @@ Keep both original files in the same folder. An indexer with the `live_pairs` vi
 The timeline, statistics and search show one photo for each pair. Use `{"isMotion":true}` with `POST /api/search/metadata` to find Live Photos. The photo's `livePhotoVideoId` points to a hidden video that syncs with the app. A signed-in client can play the original clip with `GET /api/assets/<video-id>/video/playback`, including HTTP byte ranges. The photo's original remains available separately.
 
 Both files must be in the selected folders, fully indexed and at their recorded versions. A pending folder move, missing file or replacement can temporarily remove a link. After the indexer finishes, sync again. Explicit upload links take priority over inferred matches while both upload receipts are current.
+
+## Share photo search and People with Filestash
+
+Use matching versions of the two services. The integration is optional and disabled until configured. All accounts using this shared library will see the same visible face groups, names and portraits. The phone stores synchronized metadata and may cache thumbnails locally. Confirm that this is appropriate for all OIDC users before enabling it.
+
+1. Set up [local photo analysis](../docs/smart.md) and enable description search and face grouping in the indexer. Start with the 500-photo sample. Semantic results and faces are limited to the images already analyzed. New uploads enter the analysis queue automatically only when manual-only mode is off.
+2. Generate a dedicated random credential outside the library and cache. Use at least 32 random bytes encoded as hex or Base64 in a private text file readable only by the two service accounts and administrators. Keep the API, administration and MCP credentials separate.
+3. Append `--photo-search-token-file /absolute/path/immich-rank.token` to both `serve` commands. Start the indexer first. If its port differs from 8335, also pass `--indexer-port PORT` to Immich View. The service calls only `127.0.0.1` and validates the catalog root. Keep the indexer API on loopback. Its private `POST /v1/photo-search` accepts just a query or a current thumbnail reference and returns ordered asset UUIDs.
+4. If the reverse proxy uses an allowlist, permit `POST /api/search/smart` alongside metadata search, the existing sync routes and authenticated GETs under `/api/people` and `/api/search/person`. Keep destructive methods blocked. Restarting Immich View invalidates sessions, so sign in again and let the iPhone complete synchronization.
+5. Enter a description in the Immich search field, or select a portrait in People. Search uses the same text model and ranking as Filestash. Immich matches file names without disclosing parent directories. The app can also find similar photos using an indexed image as the query. Portraits are cropped from cached JPEGs in memory. Missing previews never trigger reads of originals.
+
+The bridge implements the [4.0.1 mobile search requests](https://github.com/immich-app/immich/blob/v4.0.1/mobile/lib/infrastructure/repositories/search_api.repository.dart) and sends people and face associations through [mobile sync](https://github.com/immich-app/immich/blob/v4.0.1/mobile/lib/infrastructure/repositories/sync_api.repository.dart). The mobile list defaults to two photos for unnamed groups. Single detections remain visible in the photo details. Rename, hide or merge groups in Filestash administration. Edits to people from the phone are unsupported. To disable these features, turn off the corresponding modules in Filestash, sync existing phones and remove the optional flags from both services. Local device caches can outlive a server session.
 
 ## 2. Configure login and run the service
 

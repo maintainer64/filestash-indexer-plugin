@@ -6,7 +6,11 @@ import (
 
 // The iOS app probes these exact routes before it has a session. Keep this
 // list separate from all handlers that can read the library or user data.
-func publicMobile(w http.ResponseWriter, r *http.Request, origin string) bool {
+func publicMobile(w http.ResponseWriter, r *http.Request, origin string, configs ...photoIndex) bool {
+	var idx photoIndex
+	if len(configs) > 0 {
+		idx = configs[0]
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		return false
 	}
@@ -23,17 +27,17 @@ func publicMobile(w http.ResponseWriter, r *http.Request, origin string) bool {
 	case "/api/server/features":
 		body = map[string]bool{
 			"oauth": true, "oauthAutoLaunch": false, "passwordLogin": false, "search": true,
-			"smartSearch": false, "ocr": false, "map": false, "trash": false,
+			"smartSearch": idx.Description, "ocr": false, "map": false, "trash": false,
 			"sidecar": false, "realtimeTranscoding": false, "duplicateDetection": false,
 			"email": false, "configFile": false, "reverseGeocoding": false,
-			"facialRecognition": false, "importFaces": false,
+			"facialRecognition": idx.Faces, "importFaces": false,
 		}
 	case "/api/server/config":
 		body = map[string]any{
 			"externalDomain": origin, "isInitialized": true, "isOnboarded": true,
 			"maintenanceMode": false, "publicUsers": false, "loginPageMessage": "",
 			"oauthButtonText": button, "oauthAccountManagementUrl": "",
-			"mapDarkStyleUrl": "", "mapLightStyleUrl": "", "minFaces": 3,
+			"mapDarkStyleUrl": "", "mapLightStyleUrl": "", "minFaces": 2,
 			"trashDays": 0, "userDeleteDelay": 0,
 		}
 	case "/api/server/media-types":
@@ -81,7 +85,7 @@ func userDTO(u User) map[string]any {
 
 // UserApiRepository loads the entire preferences DTO alongside /users/me,
 // even though only the memories flag is used when signing in.
-func mobilePreferences() map[string]any {
+func mobilePreferences(faces bool) map[string]any {
 	hidden := map[string]bool{"enabled": false, "sidebarWeb": false}
 	return map[string]any{
 		"albums": map[string]string{"defaultAssetOrder": "desc"},
@@ -94,7 +98,7 @@ func mobilePreferences() map[string]any {
 		"emailNotifications": map[string]bool{"enabled": false, "albumInvite": false, "albumUpdate": false},
 		"folders":            hidden, "sharedLinks": hidden, "tags": hidden,
 		"memories":      map[string]any{"enabled": false, "duration": 5, "sidebarWeb": false},
-		"people":        map[string]any{"enabled": false, "sidebarWeb": false, "updateStrategy": "self"},
+		"people":        map[string]any{"enabled": faces, "sidebarWeb": false, "updateStrategy": "self", "minimumFaces": 2},
 		"purchase":      map[string]any{"showSupportBadge": false, "hideBuyButtonUntil": "2022-02-12T00:00:00.000Z"},
 		"ratings":       map[string]bool{"enabled": false},
 		"recentlyAdded": map[string]bool{"sidebarWeb": false},
@@ -103,13 +107,17 @@ func mobilePreferences() map[string]any {
 
 // Called only after session validation. The iOS timeline itself is populated
 // by /sync/stream. Login and preferences must not wait for the file index.
-func privateMobile(w http.ResponseWriter, r *http.Request, assets []Asset, u User) bool {
+func privateMobile(w http.ResponseWriter, r *http.Request, assets []Asset, u User, configs ...photoIndex) bool {
+	var idx photoIndex
+	if len(configs) > 0 {
+		idx = configs[0]
+	}
 	if r.Method == http.MethodPost {
 		switch r.URL.Path {
 		case "/api/auth/validateToken":
 			respond(w, http.StatusOK, map[string]bool{"authStatus": true})
-		case "/api/search/metadata":
-			mobileSearch(w, r, assets, u)
+		case "/api/search/metadata", "/api/search/smart":
+			mobileSearch(w, r, assets, u, idx)
 		default:
 			return false
 		}
@@ -123,7 +131,7 @@ func privateMobile(w http.ResponseWriter, r *http.Request, assets []Asset, u Use
 	case "/api/users/me", "/api/users/" + u.ID:
 		body = userDTO(u)
 	case "/api/users/me/preferences":
-		body = mobilePreferences()
+		body = mobilePreferences(idx.Faces)
 	case "/api/users/me/onboarding":
 		body = map[string]bool{"isOnboarded": true}
 	case "/api/auth/status":

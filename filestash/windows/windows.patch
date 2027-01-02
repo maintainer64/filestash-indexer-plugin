@@ -215,19 +215,128 @@ index 307efb918f8c6c7952de8292b37992fe4bf442b8..2b07dd3332b26c4d493947c16d8b45df
      case "video":
          return import("./viewerpage/application_video.js");
      case "ebook":
+diff --git a/public/assets/pages/filespage/ctrl_filesystem.css b/public/assets/pages/filespage/ctrl_filesystem.css
+index cef650718e44ab7d41abbca30447779dbe3c28f2..6547103f3e75c8a966dddab3e8f11a0deef41f07 100644
+--- a/public/assets/pages/filespage/ctrl_filesystem.css
++++ b/public/assets/pages/filespage/ctrl_filesystem.css
+@@ -24,4 +24,12 @@
+     }
+ }
++[is="component_filesystem"] [data-target="header"] a[data-link] {
++    display: inline-block;
++    padding: 8px 12px;
++    color: var(--color);
++    text-decoration: underline;
++    text-decoration-color: var(--primary);
++    text-underline-offset: 3px;
++}
+ [is="component_filesystem"] .empty {
+     text-align: center;
 diff --git a/public/assets/pages/filespage/ctrl_filesystem.js b/public/assets/pages/filespage/ctrl_filesystem.js
-index 4da434d8efb6cce277a0f779489443178ead14d5..34ef3f671b7e5cc3cd479cae9f2a65af61448e5b 100644
+index 4da434d8efb6cce277a0f779489443178ead14d5..0e662032348baa2f7779ca8ba8165c2bf3fcfdf0 100644
 --- a/public/assets/pages/filespage/ctrl_filesystem.js
 +++ b/public/assets/pages/filespage/ctrl_filesystem.js
-@@ -438,7 +438,7 @@ export function createLink(file, currentPath) {
-     };
+@@ -82,11 +82,16 @@ export default async function(render) {
+                 $listAfter.setAttribute("style", "");
+                 return rxjs.timer(state.search ? 450 : 0).pipe(
+-                    rxjs.switchMap(() => search(state.search).pipe(
+-                        rxjs.map(({ files }) => ({
+-                            files, ...state, ...rest,
+-                        })),
+-                    )),
++                    rxjs.switchMap(() => search(state.search, files)),
+                     removeLoader,
+-                    rxjs.tap(() => searchUrlParam(state.search)),
++                    rxjs.tap(({ feed }) => {
++                        searchUrlParam(state.search);
++                        if (!feed) return;
++                        const link = document.createElement("a");
++                        link.setAttribute("data-link", "");
++                        link.href = feed;
++                        link.textContent = "Все результаты в ленте";
++                        $header.appendChild(link);
++                    }),
++                    rxjs.map(({ files }) => ({ files, ...state, ...rest })),
+                 );
+             }
+@@ -108,5 +113,7 @@ export default async function(render) {
+             files$.next(files);
+             if (files.length === 0) {
+-                renderEmpty(createRender(qs($page, `[data-target="header"]`)), search ? ICONS.EMPTY_SEARCH : ICONS.EMPTY_FILES);
++                if (!$header.querySelector("a[data-link]")) {
++                    renderEmpty(createRender($header), search ? ICONS.EMPTY_SEARCH : ICONS.EMPTY_FILES);
++                }
+                 return rxjs.EMPTY;
+             }
+@@ -343,5 +350,5 @@ export default async function(render) {
+         rxjs.filter((e) => {
+             if (e.target.nodeName === "INPUT") return false;
+-            else if (e.target.closest("button")) return false;
++            else if (e.target.closest("button, a[data-link]")) return false;
+             else if (e.buttons !== 1) return false;
+             return !e.target.closest(`[draggable="true"]`);
+@@ -439,5 +446,5 @@ export function createLink(file, currentPath) {
  }
  
 -function gridSize(size, windowSize) {
 +export function gridSize(size, windowSize) {
      const DESIRED_FILE_WIDTH_ON_LARGE_SCREEN = 210;
      if (windowSize > 1100) return Math.max(
-         4,
+diff --git a/public/assets/pages/filespage/model_files.js b/public/assets/pages/filespage/model_files.js
+index d8ac7fbbb9e40fcc7e8beff9ce9930375605b3c6..c01d007e71bc0934a6f7e41b6892f50fe67b54b1 100644
+--- a/public/assets/pages/filespage/model_files.js
++++ b/public/assets/pages/filespage/model_files.js
+@@ -181,5 +181,5 @@ export const refresh = () => {
+ };
+ 
+-export const search = (term) => ajax({
++const searchByName = (term) => ajax({
+     url: withURLParams(`api/files/search?path=${encodeURIComponent(currentPath())}&q=${encodeURIComponent(term)}`),
+     responseType: "json"
+@@ -188,4 +188,43 @@ export const search = (term) => ajax({
+ })));
+ 
++// Keep the native query grammar for wildcards and non-library sessions.
++// The catalog route enforces the same session and per-result ACLs as the feed.
++export function search(term, listing) {
++    const q = term.trim();
++    const path = currentPath();
++    const params = new URLSearchParams(location.search);
++    if (!q || q.length > 120 || /[*$\0\r\n]/.test(term) || params.has("share") || params.has("tag") ||
++        !path.startsWith("/") || !path.endsWith("/")) return searchByName(term);
++
++    const folder = path.slice(1, -1);
++    const query = new URLSearchParams({ mode:"files", folder, q, recursive:"true", limit:"60", directory_search:"1" });
++    // This endpoint returns a raw JSON page, without the usual "status" envelope.
++    return ajax({ url: toHref("/api/files/library?") + query, responseType:"text" }).pipe(
++        rxjs.map(({ response }) => {
++            const { items, more } = JSON.parse(response);
++            if (!Array.isArray(items) || typeof more !== "boolean") throw new Error("Invalid catalog page");
++
++            // Reuse the open directory for folders and names not yet in the index.
++            const results = new Map();
++            const needle = q.toLowerCase();
++            for (const file of listing) {
++                if (!file.name.toLowerCase().includes(needle)) continue;
++                const full = path + file.name + (file.type === "directory" ? "/" : "");
++                results.set(full, { ...file, path: full });
++            }
++            for (const item of items) {
++                const full = "/" + item.path;
++                if (!full.startsWith(path) || results.has(full)) continue;
++                results.set(full, { name: basename(full), type:"file", path:full, size:item.bytes, time:item.modified_ms });
++            }
++            return {
++                files: Array.from(results.values()),
++                feed: more ? toHref("/library") + "#" + new URLSearchParams({ folder, q }) : null,
++            };
++        }),
++        rxjs.catchError(() => searchByName(term)),
++    );
++}
++
+ export const searchUrlParam = (term = null) => {
+     const url = new URL(location.href);
 diff --git a/public/assets/pages/filespage/ctrl_submenu.js b/public/assets/pages/filespage/ctrl_submenu.js
 index c91c7863c6a7c4c15d130abc10793c9809304692..989ecde31e33a53c688f67f1d2146f51fc4253f0 100644
 --- a/public/assets/pages/filespage/ctrl_submenu.js

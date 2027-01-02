@@ -1,6 +1,7 @@
 package main
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -11,7 +12,7 @@ import (
 )
 
 func personVector(x, y float32) []float32 {
-	v := make([]float32, 128)
+	v := make([]float32, faceDimensions)
 	v[0], v[1] = x, y
 	return v
 }
@@ -166,5 +167,88 @@ func TestSmartPeopleAdmin(t *testing.T) {
 	must(t, c.db.QueryRow("SELECT count(*) FROM smart_people").Scan(&remaining))
 	if remaining != 0 {
 		t.Fatal("orphaned identities after last unlink", remaining)
+	}
+}
+
+// Old signatures and boxes stay visible on their original capture. They
+// cannot enroll a new image or move to a different detection on reanalysis.
+func TestAuraFaceLegacyIsolation(t *testing.T) {
+	c, _, _ := fixture(t)
+	ctx := t.Context()
+	const key = "legacy"
+	legacy := make([]float32, 128)
+	legacy[0] = 1
+	_, err := c.db.Exec(`INSERT INTO smart_people(id,name,ignored) VALUES(1,'Ира',0),(2,'',1);
+         INSERT INTO smart_boxes(thumb,n,box) VALUES('legacy',0,'[0.1,0.2,0.3,0.4]')`)
+	must(t, err)
+	_, err = c.db.Exec(`INSERT INTO smart_faces(thumb,n,person,vector) VALUES(?,0,1,?),(?,1,2,?)`, key, packVector(legacy), key, packVector(legacy))
+	must(t, err)
+	next := putPeople(t, c, "new", personVector(1, 0))[0]
+	if next <= 2 {
+		t.Fatal("AuraFace was assigned a legacy identity")
+	}
+	if err = c.editPerson(ctx, personChange{Action: "merge", ID: next, Target: 1}); err != sql.ErrNoRows {
+		t.Fatal("cross-model merge was not rejected", err)
+	}
+	for _, faces := range [][][]float32{nil, {personVector(1, 0)}} {
+		tx, err := c.db.BeginTx(ctx, nil)
+		must(t, err)
+		must(t, storeFaces(ctx, tx, key, faces))
+		var boxes [][4]float64
+		if len(faces) > 0 {
+			boxes = append(boxes, [4]float64{.5, .5, .5, .5})
+		}
+		must(t, storeFaceBoxes(ctx, tx, key, boxes))
+		must(t, tx.Commit())
+	}
+	var kept int
+	must(t, c.db.QueryRow(`SELECT count(*) FROM smart_faces f JOIN smart_people p ON p.id=f.person
+        LEFT JOIN smart_boxes b ON b.thumb=f.thumb AND b.n=f.n
+        WHERE f.thumb=? AND f.vector=? AND (
+           (f.n=0 AND p.id=1 AND p.name='Ира' AND b.box='[0.1,0.2,0.3,0.4]') OR
+           (f.n=1 AND p.id=2 AND p.ignored=1 AND b.box IS NULL))`, key, packVector(legacy)).Scan(&kept))
+	if kept != 2 {
+		t.Fatal("lost legacy group, identity, hidden state or box")
+	}
+	tx, err := c.db.BeginTx(ctx, nil)
+	must(t, err)
+	defer tx.Rollback()
+	if storeFaces(ctx, tx, "new", [][]float32{legacy}) == nil {
+		t.Fatal("accepted obsolete SFace vector")
+	}
+}
+
+func TestAuraFaceInput(t *testing.T) {
+	p := searchImagePattern(112, 112)
+	p.rgb[0] = [3]float32{0, 127.5, 255}
+	in := auraFaceInput(p, smartWarp{a: 1})
+	if in.name != "data" || fmt.Sprint(in.shape) != "[1 3 112 112]" || len(in.pixels) != 112*112*3 {
+		t.Fatal("unexpected AuraFace input", in.name, in.shape)
+	}
+	for c, expected := range []float32{-1, 0, 1} {
+		if got := in.pixels[c*112*112]; math.Abs(float64(got-expected)) > 1e-6 {
+			t.Fatalf("channel %d = %f", c, got)
+		}
+	}
+}
+
+func TestAuraFaceRuntime(t *testing.T) {
+	dir := os.Getenv("INDEXER_SMART_TEST_DIR")
+	if dir == "" {
+		t.Skip("set INDEXER_SMART_TEST_DIR to verified Windows x64 assets")
+	}
+	e := newSmartEngine(dir)
+	defer e.close()
+	v, err := e.encodeFace(searchImagePattern(112, 112), smartWarp{a: 1})
+	must(t, err)
+	if len(v) != 512 || !(math.Abs(dotVector(v, v)-1) < 1e-5) {
+		t.Fatal("invalid AuraFace vector")
+	}
+	// Reference from the pinned ONNX model with ORT 1.22 CPU, synthetic
+	// RGB pattern, per-channel (value - 127.5) / 127.5, then L2 norm.
+	for i, want := range []float64{.01885176, .02197148, -.01203380, -.00195262, -.05671234, -.09402021} {
+		if math.Abs(float64(v[i])-want) > 1e-3 {
+			t.Fatalf("unexpected AuraFace value at %d", i)
+		}
 	}
 }

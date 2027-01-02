@@ -4,7 +4,7 @@
 
 Browse a local archive as a single timeline in [Filestash](https://github.com/mickael-kerjean/filestash). Pick a date range, search across folders, or find byte-identical copies with their full relative paths. Keep the SQLite catalog, access keys and thumbnail cache outside the originals.
 
-[Local photo analysis](docs/smart.md) is optional and off by default. The same indexer can group faces, look up places offline and tag cached thumbnails on Windows x64. No separate inference service is required.
+Use the regular search field in a folder or the timeline. It always searches file names and paths. With [local photo analysis](docs/smart.md) enabled, it can also find a named person, a place or a scene such as `sunset by the sea`. On Windows x64, install **Search by description** to match multilingual queries against cached photos. To group faces, install **People** separately. The models run in the indexer and are off by default.
 
 ## Choose your services
 

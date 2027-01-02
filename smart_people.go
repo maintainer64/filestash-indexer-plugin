@@ -7,6 +7,7 @@ import (
 	"errors"
 	"math"
 	"net/http"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -14,19 +15,26 @@ import (
 
 func (c *catalog) initPeople() error {
 	_, err := c.db.Exec(`
-    -- A secondary index stores rowid after the indexed columns. Read just
-    -- the first surviving example per group, also after unlink or split.
-    CREATE INDEX IF NOT EXISTS smart_anchor ON smart_faces(person);
+    CREATE TABLE IF NOT EXISTS smart_boxes(
+       thumb TEXT NOT NULL,n INTEGER NOT NULL,box TEXT NOT NULL,PRIMARY KEY(thumb,n));
+    CREATE TRIGGER IF NOT EXISTS smart_box_removed AFTER DELETE ON smart_faces
+    BEGIN DELETE FROM smart_boxes WHERE thumb=OLD.thumb AND n=OLD.n; END;
+    CREATE TRIGGER IF NOT EXISTS smart_box_replaced AFTER UPDATE OF n ON smart_faces WHEN OLD.n<>NEW.n
+    BEGIN DELETE FROM smart_boxes WHERE thumb=OLD.thumb AND n=OLD.n; END;
+    -- Filter by model size before selecting each person's first examples.
+    -- The trailing rowid in the index keeps their order stable.
+    CREATE INDEX IF NOT EXISTS smart_face_model ON smart_faces(person,length(vector));
     CREATE TRIGGER IF NOT EXISTS smart_last_face AFTER DELETE ON smart_faces
     WHEN NOT EXISTS(SELECT 1 FROM smart_faces WHERE person=OLD.person)
     BEGIN DELETE FROM smart_people WHERE id=OLD.person; END;`)
 	return err
 }
 
-// Conservative starting values for unit SFace vectors. Ambiguous matches
+// Conservative starting values for unit AuraFace vectors. Ambiguous matches
 // become separate unnamed groups that the owner can merge explicitly.
 const (
-	faceScore        = 0.54
+	legacyFaceBytes  = 128 * 4 // SFace vectors belong to a separate embedding space
+	faceScore        = 0.47
 	faceMargin       = 0.04
 	sameCaptureScore = 0.86
 )
@@ -48,58 +56,148 @@ func (m faceMatch) accepted(limit float64) bool {
 	return m.id > 0 && m.first >= limit && m.first-m.second >= faceMargin
 }
 
-// No label propagation through a chain of looser and looser matches. The
-// first surviving face is the stable representative. One indexed lookup per
-// person serves every face of a new photo. Ignored groups also participate so
-// that they stay hidden as new photos arrive. No group can win twice.
-func storeFaces(ctx context.Context, tx *sql.Tx, key string, faces [][]float32) error {
-	for _, v := range faces {
-		if len(v) != 128 || !(math.Abs(dotVector(v, v)-1) < 0.001) {
-			return errors.New("invalid face embedding")
+// The earliest surviving face anchors each group. Only examples that match
+// that anchor directly may vote, so a chain of later matches cannot drift.
+// Treat near-identical captures as a single reference.
+type faceReferences [][]float32
+
+func (refs faceReferences) add(v []float32) faceReferences {
+	for i, ref := range refs {
+		s := dotVector(ref, v)
+		if (i == 0 && s < faceScore) || s >= sameCaptureScore {
+			return refs
 		}
 	}
-	if len(faces) == 0 {
-		_, err := tx.ExecContext(ctx, "DELETE FROM smart_faces WHERE thumb=?", key)
-		return err
+	return append(refs, v)
+}
+
+// Give each group exactly one score. If the original view is weak, two
+// independent views must both clear the unchanged threshold and margin.
+func (refs faceReferences) score(v []float32) float64 {
+	direct := dotVector(refs[0], v)
+	var best, second float64
+	for _, ref := range refs[1:] {
+		s := dotVector(ref, v)
+		if s > best {
+			best, second = s, best
+		} else if s > second {
+			second = s
+		}
 	}
-	matches := make([]faceMatch, len(faces))
-	previous := make([]faceMatch, len(faces))
+	if direct >= faceScore {
+		direct = max(direct, (direct+best)/2)
+	}
+	return max(direct, second)
+}
+
+// Inspect at most four indexed rows per group. Keep ignored people in the
+// competition so newly matched photos of them also remain hidden.
+func matchFaceGroups(ctx context.Context, tx *sql.Tx, key string, faces [][]float32, matches []faceMatch) error {
 	rows, err := tx.QueryContext(ctx, `
-        SELECT p.id,0,(SELECT vector FROM smart_faces INDEXED BY smart_anchor
-            WHERE person=p.id AND thumb<>? ORDER BY rowid LIMIT 1)
-        FROM smart_people p
-        UNION ALL SELECT person,1,vector FROM smart_faces WHERE thumb=?`, key, key)
+        SELECT p.id,f.vector FROM smart_people p CROSS JOIN smart_faces f
+        WHERE f.rowid IN (SELECT rowid FROM smart_faces INDEXED BY smart_face_model
+            WHERE person=p.id AND thumb<>? AND length(vector)=? ORDER BY rowid LIMIT 4)
+        ORDER BY p.id,f.rowid`, key, faceDimensions*4)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	for rows.Next() {
-		var id int64
-		var old bool
-		var raw []byte
-		if err = rows.Scan(&id, &old, &raw); err != nil {
-			return err
-		}
-		if len(raw) != 128*4 {
-			continue
-		}
-		anchor := unpackVector(raw)
-		target := matches
-		if old {
-			target = previous
+	var group int64
+	var refs faceReferences
+	score := func() {
+		if len(refs) == 0 {
+			return
 		}
 		for i, v := range faces {
-			target[i].observe(id, dotVector(v, anchor))
+			matches[i].observe(group, refs.score(v))
+		}
+	}
+	for rows.Next() {
+		var id int64
+		var raw []byte
+		if err = rows.Scan(&id, &raw); err != nil {
+			return err
+		}
+		if id != group {
+			score()
+			refs = refs[:0]
+			group = id
+		}
+		if len(raw) == faceDimensions*4 {
+			refs = refs.add(unpackVector(raw))
+		}
+	}
+	score()
+	return rows.Err()
+}
+
+func storeFaces(ctx context.Context, tx *sql.Tx, key string, faces [][]float32) error {
+	for _, v := range faces {
+		if len(v) != faceDimensions || !(math.Abs(dotVector(v, v)-1) < 0.001) {
+			return errors.New("invalid face embedding")
+		}
+	}
+	// Re-running the same detector to fill missing boxes should not
+	// reclassify a single existing photo, even with lookalikes in frame.
+	previous := make([]faceMatch, len(faces))
+	exact := make([]int64, len(faces))
+	rows, err := tx.QueryContext(ctx, "SELECT n,person,vector FROM smart_faces WHERE thumb=?", key)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var oldCount, identical int
+	for rows.Next() {
+		var n int
+		var id int64
+		var raw []byte
+		if err = rows.Scan(&n, &id, &raw); err != nil {
+			return err
+		}
+		oldCount++
+		if len(raw) == legacyFaceBytes {
+			// We cannot prove a correspondence between SFace and AuraFace.
+			// Preserve the entire previous capture, including manually split,
+			// named and hidden identities, even if no face is detected now.
+			return nil
+		}
+		if len(raw) != faceDimensions*4 {
+			return errors.New("unexpected stored face dimensions")
+		}
+		prior := unpackVector(raw)
+		for i, v := range faces {
+			if slices.Equal(prior, v) {
+				if i == n {
+					identical++
+				}
+				if exact[i] == 0 || i == n {
+					exact[i] = id
+				}
+			}
+			previous[i].observe(id, dotVector(v, prior))
 		}
 	}
 	if err = rows.Err(); err != nil {
+		return err
+	}
+	if identical == len(faces) && identical == oldCount {
+		return nil
+	}
+	if len(faces) == 0 {
+		_, err = tx.ExecContext(ctx, "DELETE FROM smart_faces WHERE thumb=?", key)
+		return err
+	}
+	matches := make([]faceMatch, len(faces))
+	if err = matchFaceGroups(ctx, tx, key, faces, matches); err != nil {
 		return err
 	}
 	// Preserve a manual split, name or ignore on re-analysis even when the
 	// detector now returns the faces in a different order.
 	winners := map[int64]int{}
 	for i, old := range previous {
-		if old.accepted(sameCaptureScore) {
+		if exact[i] != 0 {
+			matches[i] = faceMatch{id: exact[i], first: 3}
+		} else if old.accepted(sameCaptureScore) {
 			old.first++ // These matches outrank comparisons to other images.
 			matches[i] = old
 		}
@@ -119,6 +217,18 @@ func storeFaces(ctx context.Context, tx *sql.Tx, key string, faces [][]float32) 
 			if err = tx.QueryRowContext(ctx, "INSERT INTO smart_people DEFAULT VALUES RETURNING id").Scan(&id); err != nil {
 				return err
 			}
+		} else if oldCount > 0 {
+			// Keep the surviving anchor's rowid even if detections reordered.
+			res, e := tx.ExecContext(ctx, `UPDATE smart_faces SET n=?,vector=?
+                WHERE thumb=? AND person=? AND n<0`, i, packVector(v), key, id)
+			if e != nil {
+				return e
+			}
+			if n, e := res.RowsAffected(); e != nil {
+				return e
+			} else if n > 0 {
+				continue
+			}
 		}
 		if _, err = tx.ExecContext(ctx, "INSERT INTO smart_faces(thumb,n,person,vector) VALUES(?,?,?,?)", key, i, id, packVector(v)); err != nil {
 			return err
@@ -126,6 +236,38 @@ func storeFaces(ctx context.Context, tx *sql.Tx, key string, faces [][]float32) 
 	}
 	_, err = tx.ExecContext(ctx, "DELETE FROM smart_faces WHERE thumb=? AND n<0", key)
 	return err
+}
+
+// The boxes are paired by detection index in the same transaction as the
+// embeddings. Never publish partial or out-of-frame coordinates.
+func storeFaceBoxes(ctx context.Context, tx *sql.Tx, key string, boxes [][4]float64) error {
+	var count, legacy int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*),count(*) FILTER(WHERE length(vector)=?)
+        FROM smart_faces WHERE thumb=?`, legacyFaceBytes, key).Scan(&count, &legacy); err != nil {
+		return err
+	}
+	// Detection order may differ between model generations.
+	if legacy > 0 {
+		return nil
+	}
+	if count != len(boxes) {
+		return errors.New("unexpected face box count")
+	}
+	for n, box := range boxes {
+		x, y, w, h := box[0], box[1], box[2], box[3]
+		if !(x >= 0 && y >= 0 && w > 0 && h > 0 && x+w <= 1 && y+h <= 1) {
+			return errors.New("invalid face box")
+		}
+		raw, err := json.Marshal(box)
+		if err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO smart_boxes(thumb,n,box) VALUES (?,?,?)
+                ON CONFLICT(thumb,n) DO UPDATE SET box=excluded.box WHERE box<>excluded.box`, key, n, string(raw)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type personChange struct {
@@ -168,6 +310,14 @@ func (c *catalog) editPerson(ctx context.Context, change personChange) error {
 			return err
 		}
 		var overlap bool
+		// A manual merge must not make new detections inherit an old name.
+		if err = tx.QueryRowContext(ctx, `SELECT count(DISTINCT length(vector))>1 FROM smart_faces
+             WHERE person IN (?,?)`, change.ID, change.Target).Scan(&overlap); err != nil {
+			return err
+		}
+		if overlap {
+			return sql.ErrNoRows
+		}
 		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM smart_faces a JOIN smart_faces b
           ON a.thumb=b.thumb WHERE a.person=? AND b.person=?)`, change.ID, change.Target).Scan(&overlap); err != nil {
 			return err

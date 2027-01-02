@@ -253,7 +253,7 @@ func (c *catalog) thumbs(ctx context.Context, r *http.Request) (any, error) {
 	})
 	c.settings.mu.RUnlock()
 	sc := c.smartSettings()
-	batch.Analysis = sc.Faces || sc.Objects || sc.Semantic || sc.Similar
+	batch.Analysis = sc.Faces || sc.Description || sc.Similar
 	batch.EXIF = sc.EXIF
 	batch.Places = sc.EXIF && sc.Places
 	return batch, err

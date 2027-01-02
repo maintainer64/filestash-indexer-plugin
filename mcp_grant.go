@@ -77,7 +77,7 @@ func runMCPCommand(args []string, out io.Writer) error {
 		opts.BoolVar(&g.Originals, "originals", false, "allow reading original files")
 		opts.BoolVar(&g.Faces, "faces", false, "allow face groups and names")
 		opts.BoolVar(&g.Locations, "locations", false, "allow EXIF including precise coordinates")
-		opts.BoolVar(&g.Semantic, "semantic", false, "allow indexed tags and visual similarity")
+		opts.BoolVar(&g.Semantic, "semantic", false, "allow description search and visual similarity")
 	}
 	if opts.Parse(args[1:]) != nil || opts.NArg() != 0 {
 		return errors.New("invalid mcp arguments")

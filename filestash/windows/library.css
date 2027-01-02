@@ -137,9 +137,7 @@
     .library .library-path,.library .library-full-path {font-size:.78rem}
     .library .component_thing.view-list .component_filesize {display:none}
 }
-.library [data-photo-filters] input[name="smart"] {width:13em}
-.library [data-photo-filters] input[name="person"] {width:9em}
-.library [data-photo-filters] small a {color:inherit;text-decoration:underline}
+.library [data-geo-credit] a {color:inherit;text-decoration:underline}
 .library [data-photo-labels] {display:flex;flex-wrap:wrap;gap:4px;min-width:0}
 .library [data-photo-labels]:empty {display:none}
 .library .library-info {margin:3px 10px 0 43px;font-size:.78rem;color:var(--light);min-width:0}
@@ -152,11 +150,13 @@
     color:var(--color);background:var(--border);border-radius:5px;font-size:.78rem;cursor:pointer;
     padding:4px 7px;max-width:100%;white-space:normal;overflow-wrap:anywhere;
 }
+.library .library-info .library-person,.library [is="component_submenu"] .summary .action [data-photo-labels] .library-person {
+    display:inline-flex;align-items:center;gap:6px;
+}
+.library .library-person canvas {border-radius:50%;width:32px;height:32px;flex:none}
+.library [data-photo-labels] .library-person canvas {width:22px;height:22px}
 .library .library-info button:hover {text-decoration:underline}
 .library .library-info :is(button,summary):focus-visible {outline:2px solid var(--primary)}
 @media(max-width:640px) {
-    .library [data-photo-filters] label:first-child {grid-column:1/-1}
-    .library [data-photo-filters] label {display:grid;grid-template-columns:minmax(0,1fr)}
-    .library [data-photo-filters] label input[name] {width:100%}
     .library .library-info {margin-left:10px}
 }

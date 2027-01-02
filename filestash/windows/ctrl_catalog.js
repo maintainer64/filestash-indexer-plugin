@@ -9,14 +9,13 @@ const smartModules = [
     ["exif", "Дата съёмки и камера", "EXIF"],
     ["places", "GPS и ближайший город", "GeoNames"],
     ["similar", "Похожие фотографии", "pHash"],
-    ["faces", "Группировка лиц", "YuNet + SFace"],
-    ["objects", "Предметы", "NanoDet"],
-    ["semantic", "Поиск по сюжету", "TinyCLIP"],
+    ["faces", "Группировка лиц", "YuNet + AuraFace · 261 MB"],
+    ["description", "Поиск по описанию", "Multilingual CLIP · 227 MB"],
 ];
 const smartPermissions = [
     ["faces", "Люди и группы лиц"],
     ["locations", "EXIF, места и точные GPS-координаты"],
-    ["semantic", "Метки и поиск по содержимому"],
+    ["semantic", "Поиск по описанию и похожие фотографии"],
 ];
 const checkbox = (key, title) => `<label class="permission"><span class="component_checkbox"><input name="${key}" type="checkbox" autocomplete="off"><span></span></span>${title}</label>`;
 const smartForm = `
@@ -29,8 +28,9 @@ const smartForm = `
                 <small>Модели обрабатывают только готовые миниатюры. EXIF читается при создании новых копий.</small>
                 <small>Люди и координаты видны пользователям с доступом к фотографиям.</small>
                 <small>Модели скачиваются отдельно. Вместе с первой устанавливается ONNX Runtime.</small>
+                <small>Введите описание в общей строке поиска. Выбор человека в сведениях о снимке покажет фотографии с ним.</small>
                 <small hidden data-cache-warning>Для анализа миниатюр запустите индексатор с <code>--smart-cache</code> или <code>--mcp-cache</code>.</small>
-                <small hidden data-inference-warning>Для анализа лиц, предметов и сюжетов нужен индексатор Windows x64.</small>
+                <small hidden data-inference-warning>Для группировки лиц и поиска по описанию нужен индексатор Windows x64.</small>
                 ${smartModules.map(([key, title, model]) => `
                     <div class="operation">
                         <div>${checkbox(key, title)}<small>${model}</small></div>

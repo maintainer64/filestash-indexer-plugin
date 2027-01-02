@@ -17,15 +17,14 @@ import (
 )
 
 // Aggregate-only benchmark. The production DB is opened read-only, and
-// vectors, labels, group assignments and cache keys never leave memory.
+// vectors, group assignments and cache keys never leave memory.
 type pilotReport struct {
 	Photos          int              `json:"photos"`
 	Missing         int              `json:"missing"`
 	Faces           int              `json:"faces"`
 	Grouped         int              `json:"people_with_multiple_photos"`
 	PhotosWithFaces int              `json:"photos_with_faces"`
-	Objects         int              `json:"photos_with_objects"`
-	Scenes          int              `json:"photos_with_scenes"`
+	Embeddings      int              `json:"embeddings"`
 	Elapsed         int64            `json:"elapsed_ms"`
 	First           int64            `json:"first_ms"`
 	Median          int64            `json:"median_ms"`
@@ -125,7 +124,7 @@ func runPilot(ctx context.Context, root *os.Root, keys []string, e *smartEngine)
 			continue
 		}
 		pic := smartPixels(img)
-		for _, m := range []string{"similar", "faces", "objects", "semantic"} {
+		for _, m := range []string{"similar", "faces", "description"} {
 			at := time.Now()
 			r, err := e.analyze(pic, m)
 			if err != nil {
@@ -147,12 +146,8 @@ func runPilot(ctx context.Context, root *os.Root, keys []string, e *smartEngine)
 				report.Faces += len(r.faces)
 				report.PhotosWithFaces++
 			}
-			if len(r.tags) > 0 {
-				if m == "objects" {
-					report.Objects++
-				} else {
-					report.Scenes++
-				}
+			if len(r.vector) > 0 {
+				report.Embeddings++
 			}
 		}
 		report.Photos++

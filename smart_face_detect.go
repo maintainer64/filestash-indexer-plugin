@@ -19,9 +19,13 @@ func (a faceCandidate) overlap(b faceCandidate) float64 {
 	return w * h / (a.w*a.h + b.w*b.h - w*h)
 }
 
-// Least squares similarity map from SFace's 112-pixel reference points
-// back to the thumbnail, using YuNet's two eyes, nose and mouth corners.
+// Fit YuNet's five landmarks to the ArcFace 112-pixel template, then
+// invert that similarity for our destination-to-source sampler. Fitting
+// directly in reverse would shrink the crop when landmarks are noisy.
 func alignSmartFace(points []float64) (smartWarp, bool) {
+	if len(points) != 10 {
+		return smartWarp{}, false
+	}
 	ref := [10]float64{38.2946, 51.6963, 73.5318, 51.5014, 56.0252, 71.7366, 41.5493, 92.3655, 70.7299, 92.2041}
 	var u, v, x, y float64
 	for j := 0; j < 10; j += 2 {
@@ -36,10 +40,13 @@ func alignSmartFace(points []float64) (smartWarp, bool) {
 		dx, dy := points[j]-x, points[j+1]-y
 		a += dx*du + dy*dv
 		b += dy*du - dx*dv
-		den += du*du + dv*dv
+		den += dx*dx + dy*dy
 	}
-	a /= den
-	b /= den
+	norm := a*a + b*b
+	if !(norm > 0) {
+		return smartWarp{}, false
+	}
+	a, b = a*den/norm, b*den/norm
 	scale := math.Hypot(a, b)
 	if !(scale >= .32 && scale < 6) {
 		return smartWarp{}, false
@@ -51,7 +58,37 @@ func alignSmartFace(points []float64) (smartWarp, bool) {
 	}
 	return w, residual <= scale*32
 }
-func (e *smartEngine) faces(p *smartImage) ([][]float32, error) {
+
+// YuNet coordinates have already been mapped back through the letterbox.
+// Clip partially visible faces to the displayed, auto-oriented thumbnail.
+func (f faceCandidate) bounds(p *smartImage) ([4]float64, bool) {
+	w, h := float64(p.w), float64(p.h)
+	left, top := max(0, f.x/w), max(0, f.y/h)
+	right, bottom := min(1, (f.x+f.w)/w), min(1, (f.y+f.h)/h)
+	return [4]float64{left, top, right - left, bottom - top}, right > left && bottom > top
+}
+
+const faceDimensions = 512
+
+// AuraFace v1 glintr100.onnx begins directly with a convolution. Match
+// InsightFace's ArcFace input: aligned RGB, NCHW, normalized to [-1,1].
+func auraFaceInput(p *smartImage, align smartWarp) smartTensor {
+	const scale = 1 / 127.5
+	return p.tensor("data", 112, align, false, [3]float32{127.5, 127.5, 127.5}, [3]float32{scale, scale, scale})
+}
+
+func (e *smartEngine) encodeFace(p *smartImage, align smartWarp) ([]float32, error) {
+	out, err := e.ort.infer(e.dir, smartAura, []smartTensor{auraFaceInput(p, align)}, []string{"1333"})
+	if err != nil {
+		return nil, err
+	}
+	if len(out) != 1 {
+		return nil, errors.New("unexpected AuraFace output count")
+	}
+	return unitVector(out[0], faceDimensions)
+}
+
+func (e *smartEngine) faces(p *smartImage) ([][]float32, [][4]float64, error) {
 	warp := p.resize(640, false)
 	unit := [3]float32{1, 1, 1}
 	input := p.tensor("input", 640, warp, true, [3]float32{}, unit)
@@ -63,14 +100,17 @@ func (e *smartEngine) faces(p *smartImage) ([][]float32, error) {
 	}
 	out, err := e.ort.infer(e.dir, smartYunet, []smartTensor{input}, names)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	if len(out) != len(names) {
+		return nil, nil, errors.New("unexpected YuNet output count")
 	}
 	var all []faceCandidate
 	for level, stride := range []int{8, 16, 32} {
 		dim := 640 / stride
 		cls, obj, box, kps := out[level*4], out[level*4+1], out[level*4+2], out[level*4+3]
 		if len(cls) != dim*dim || len(obj) != len(cls) || len(box) != 4*len(cls) || len(kps) != 10*len(cls) {
-			return nil, errors.New("unexpected YuNet output")
+			return nil, nil, errors.New("unexpected YuNet output")
 		}
 		for i, pred := range cls {
 			score := math.Sqrt(float64(max(0, min(1, pred)) * max(0, min(1, obj[i]))))
@@ -98,24 +138,22 @@ func (e *smartEngine) faces(p *smartImage) ([][]float32, error) {
 	slices.SortFunc(all, func(a, b faceCandidate) int { return cmp.Compare(b.score, a.score) })
 	var kept []faceCandidate
 	var vectors [][]float32
+	var boxes [][4]float64
 	for _, f := range all {
-		if slices.ContainsFunc(kept, func(x faceCandidate) bool { return f.overlap(x) > .3 }) {
+		bounds, visible := f.bounds(p)
+		if !visible || slices.ContainsFunc(kept, func(x faceCandidate) bool { return f.overlap(x) > .3 }) {
 			continue
 		}
 		kept = append(kept, f)
-		crop := p.tensor("data", 112, f.align, false, [3]float32{}, unit)
-		feat, err := e.ort.infer(e.dir, smartSface, []smartTensor{crop}, []string{"fc1"})
+		v, err := e.encodeFace(p, f.align)
 		if err != nil {
-			return nil, err
-		}
-		v, err := unitVector(feat[0], 128)
-		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		vectors = append(vectors, v)
+		boxes = append(boxes, bounds)
 		if len(kept) == 12 {
 			break
 		}
 	}
-	return vectors, nil
+	return vectors, boxes, nil
 }

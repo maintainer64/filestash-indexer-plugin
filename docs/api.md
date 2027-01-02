@@ -42,8 +42,8 @@ Returns a JSON array of files. Paths are relative to `--root` and use forward sl
 | `folder` | Exact, case-sensitive subfolder. Omit to search the entire indexed selection. |
 | `recursive` | `true` by default. Use `false` for direct children only. |
 | `kind` | `all` (default), `photo`, `video`, `document` or `other`. Classification uses the extension. |
-| `q` | Case-insensitive substring of the relative path. |
-| `smart` | All requested keywords must match an object or scene tag. Accepts up to eight words. |
+| `q` | Case-insensitive substring of the relative path, including file name. Enabled photo features can add matches. Up to 1,024 UTF-8 bytes. |
+| `people` | Use `1` to list photos with at least one visible face. Requires face grouping. |
 | `person`, `person_name` | Positive group ID or a substring of a manually assigned name. Hidden groups are excluded. |
 | `place` | Nearest city, an alias or an ISO two-letter country code. |
 | `similar` | Relative path of a photo. Returns other photos within eight bits of its perceptual hash. |
@@ -53,11 +53,30 @@ Returns a JSON array of files. Paths are relative to `--root` and use forward sl
 | `from`, `until` | Inclusive lower and exclusive upper bound. Use `YYYY-MM-DD` at UTC midnight or an RFC 3339 timestamp. The upper bound must follow the lower bound. |
 | `limit`, `offset` | 1–500 entries per page, default 100. Offset starts at 0. |
 
+### Search with `q`
+
+Every path appears once. A path match takes priority, followed by a manually assigned person name, `#` plus a visible group ID, or a place. With `description` enabled, photos can also match a free-form description in English, Russian or another language supported by the text model. These matches are ranked by cosine similarity to stored image vectors. `sort` and `order` break ties. An explicit filter such as `person` or `place` narrows all matches, including path matches.
+
+`q` invokes the text encoder for queries with at least three letters, at most 256 Unicode characters and none of `/`, `\`, `.` or `#`. Path and other eligible matches still work if the query skips the model, the model is unavailable or the photo has no vector. A plain number does not select a person. Encode a literal `#` as `%23` in a URL or use curl's `--data-urlencode`.
+
+```sh
+index_request api --get "$base/v1/files" --data-urlencode 'q=закат у моря' --data-urlencode 'kind=photo'
+index_request api --get "$base/v1/files" --data-urlencode 'q=#12'
+```
+
+**Upgrading a client.** Send search text in `q`. Requests with the retired `smart` query parameter return HTTP 400. Remove this parameter from older integrations. The `smart` property of a file in a response still contains optional photo metadata.
+
+### Date bounds
+
 For `time_field=filename`, use date-only bounds. The first ten characters of the basename must form a valid `YYYY-MM-DD` date for a file to match a bound. For example, the following finds photos named with a January 2026 date regardless of import time.
 
 ```sh
 index_request api "$base/v1/files?kind=photo&time_field=filename&from=2026-01-01&until=2026-02-01"
 ```
+
+## GET /v1/directory-search
+
+Filestash uses this variant of `/v1/files` for its regular folder search. Send a nonempty `q` and `recursive=true`. The folder must be covered by the indexed selection and the first walk must be complete. An unsupported request returns HTTP 400 so Filestash can fall back to its native search. The index response contains files. Filestash merges these with matching entries in the current directory, including folders.
 
 ## GET /v1/duplicates
 
@@ -70,6 +89,8 @@ Uses `limit` and `offset` in groups. Results cover all included folders and are 
 The indexer groups equal nonzero sizes, hashes candidates with BLAKE3 and verifies matching contents byte by byte. It can reuse verified results for unchanged versions. Hard-linked files are excluded from savings. Extra bytes equal the size times the number of copies beyond one. Actual disk usage can differ. The API never removes originals.
 
 ## GET /v1/status
+
+`smart_filters` reports which searches are enabled. `description` controls free-form photo descriptions in `q`. The other flags are `person`, `place` and `similar`. These flags describe configuration. Check model readiness and job counts separately under `/v1/admin/smart`.
 
 A response of `null` means there is no current report yet. This can happen before the first directory walk ends or after changing included folders. The initial list becomes available before duplicate verification finishes. Later full scans keep the preceding snapshot visible until publication.
 
@@ -126,9 +147,13 @@ With `--metrics-port` enabled, `GET /metrics` on that separate loopback port exp
 
 ## Local photo analysis
 
-See [setup and operating limits](smart.md). All features are opt-in. A file's optional `smart` object can contain `taken`, `camera`, `lat`, `lon`, `altitude`, `city`, `country`, `tags`, `people` (ID and name) and `similar` (a perceptual hash is available). The value of `taken` is local capture time with a UTC offset when known. Treat coordinates as private. File dates retain their original meanings.
+See [setup and operating limits](smart.md). All features are opt-in. A file's optional `smart` object can contain `taken`, `camera`, `lat`, `lon`, `altitude`, `city`, `country`, `people` (ID, optional name and optional box) and `similar` (a perceptual hash is available). The value of `taken` is local capture time with a UTC offset when known. Treat coordinates as private. File dates retain their original meanings.
 
-With the administrative credential, `GET /v1/admin/smart` reports the current `config`, installed components, execution support, queue totals and any installation in progress. For `POST`, send a JSON object containing the complete `config` from the GET response, or one action. `{"action":"install","module":"faces"}` begins a background download. Other modules are `objects`, `semantic` and `places`. Set `manual_only: true` in the configuration to suppress automatic queueing on new preview receipts. Existing jobs continue. `{"action":"sample"}` selects up to 500 distinct ready photo keys in stable key order before assigning modules. It does not enumerate the cache. `{"action":"backfill"}` queues all existing keys. `{"action":"retry"}` retries missing and failed work. All three queue actions use the saved module selection and never regenerate a thumbnail.
+`smart.people[].box` contains `[left, top, width, height]` in fractions of the oriented thumbnail, measured from the top left. The grid view can render a portrait from this thumbnail. Legacy groups with 128-dimensional vectors keep their assignments and may lack boxes. New AuraFace results use 512 dimensions. New faces cannot join a group through a legacy vector match. MCP omits face boxes. Neither API returns embeddings.
+
+With the administrative credential, `GET /v1/admin/smart` reports the current `config`, installed components, execution support, queue totals and any installation in progress. For `POST`, send a JSON object containing the complete `config` from the GET response, or one action. `{"action":"install","module":"description"}` starts a background download of multilingual CLIP assets (about 227 MB plus the shared ONNX Runtime on Windows x64). The other installable modules are `faces` (YuNet and fal AuraFace v1, about 261 MB) and `places` (GeoNames). Fetch the current `config` before editing it. Remove the obsolete `objects` and `semantic` module settings from saved client templates. The MCP permission `--semantic` still controls access to `description` and `similar`.
+
+After installation, enable `description` in the saved configuration. Set `manual_only: true` in the configuration to suppress automatic queueing on new preview receipts. Existing jobs continue. `{"action":"sample"}` selects up to 500 distinct ready photo keys in stable key order before assigning modules. It does not enumerate the cache. `{"action":"backfill"}` queues missing work for existing keys. Adding `description` does not require a catalog rebuild. `{"action":"retry"}` retries missing and failed work. All three queue actions use the saved module selection and never regenerate a thumbnail.
 
 Administrators can list counts with `GET /v1/admin/places` or `GET /v1/admin/people`. The latter supports POST with an `id` and an `action` of `rename` (add `name`), `merge` (add `target`), `split` (add `path`), or `ignore`. These actions edit catalog labels only.
 

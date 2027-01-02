@@ -6,7 +6,7 @@ The built-in Model Context Protocol (MCP) server lets a local assistant search a
 
 Start with metadata only. For example, a client with access to `Photos/Trips` can answer “Which photos in Sea have identical copies?” without opening the original files. You can grant thumbnail access or full file reads separately.
 
-[Photo analysis](smart.md) adds three independent `mcp issue` flags. Use `--faces` for group IDs and names, `--locations` for EXIF and exact GPS coordinates, and `--semantic` for tags and perceptual similarity. Existing tokens receive none of these grants. The corresponding `search_files` filters are `person`, `person_name`, `place`, `smart` and `similar`. Use a path relative to the permitted folder for `similar`.
+[Local photo analysis](smart.md) can extend the usual `search_files` query with names, places and multilingual descriptions. Only the enabled features granted to the token participate. Preview and original file access remain separate.
 
 ## 1. Start a local server
 
@@ -128,8 +128,13 @@ The server uses stateless HTTP with JSON responses. Send a single `Authorization
 | Default | `catalog_status`, `search_files`, `find_duplicates` | Published catalog |
 | `--previews` | `get_thumbnail` when `--mcp-cache` is configured | Existing cached JPEG |
 | `--originals` | `read_file` | Original file on the library drive |
+| `--faces` | Extends `search_files` | Visible group IDs and manually assigned names |
+| `--locations` | Extends `search_files` | EXIF including exact GPS coordinates, places |
+| `--semantic` | Extends `search_files` | Free-form description search and perceptual similarity |
 
-The two optional flags are independent. A client with `--originals` can copy every accessible file in full. Grant this only to trusted clients, preferably for a narrow folder and a short lifetime. All MCP tools are read-only. Clients cannot modify files, start scans or issue tokens over MCP.
+The three photo grants are independent. An existing `--semantic` grant includes description search as soon as the server enables `description`. Review existing grants before enabling it. `catalog_status.semantic_enabled` means the token has this permission and the server has enabled `description`, `similar` or both. It does not indicate whether CLIP vectors are ready. The server keeps face boxes and embeddings out of MCP responses.
+
+The preview and original file grants are independent. A client with `--originals` can copy every accessible file in full. Grant this only to trusted clients, preferably for a narrow folder and a short lifetime. All MCP tools are read-only. Clients cannot modify files, start scans or issue tokens over MCP.
 
 - `--name` must match `[a-z0-9][a-z0-9_-]{0,63}`. Use a distinct name for each client. Expired records still reserve their names.
 - `--folder` is mandatory. Use exact case and forward slashes, without a leading or trailing slash. A single `.` grants access to the entire indexed selection. A narrower grant covers its intersection with that selection, including files added there later. Issuing a key does not check whether the folder exists.
@@ -177,7 +182,17 @@ These examples show the `arguments` object for `tools/call` using the `Photos/Tr
 | `get_thumbnail` | `{"path":"Sea/boat.jpg"}` | An MCP image block containing a cached JPEG |
 | `read_file` | `{"path":"Sea/notes.txt","offset":0,"size":4096}` | One Base64-encoded chunk and its version |
 
-`search_files` searches a case-insensitive path substring with `q`. Use `direct_only: true` to omit subfolders. The supported kinds are `photo`, `video`, `document`, `other` and `all`. Sort by `created`, `modified`, `size` or `path` with `asc` or `desc`. The default is newest creation time first. Linux uses modification time for creation time.
+`search_files` always matches `q` against relative paths, including file names, without regard to case. Matches appear once per path. With the appropriate grants, the next matches are person names, `#12` for a group ID or places, followed by photos ranked by description similarity. Sort settings break ties. The explicit filters `person`, `person_name`, `place` and `similar` (photo path relative to the granted folder) narrow these results.
+
+Clients upgrading from older versions should drop the retired `smart` argument and pass search text in `q`. To try a description with a `--semantic` token, install and enable `description` on a Windows x64 indexer and process a sample of cached thumbnails. Send the usual `search_files` arguments.
+
+```json
+{"q":"red bicycle by the sea","kind":"photo","limit":10}
+```
+
+The description model accepts queries containing at least three letters, up to 256 Unicode characters, without `/`, `\`, `.` or `#`. Other matches remain available when the model is skipped or unavailable. The overall `q` limit is 1,024 UTF-8 bytes.
+
+Use `direct_only: true` to omit subfolders. The supported kinds are `photo`, `video`, `document`, `other` and `all`. Sort by `created`, `modified`, `size` or `path` with `asc` or `desc`. The default is newest creation time first. Linux uses modification time for creation time.
 
 For example, to search for photos whose names begin with a date in June, pass the following arguments.
 
@@ -185,7 +200,7 @@ For example, to search for photos whose names begin with a date in June, pass th
 {"kind":"photo","time_field":"filename","from":"2025-06-01","until":"2025-07-01"}
 ```
 
-`from` is inclusive and `until` exclusive. `filename` reads the first 10 characters of the file name as `YYYY-MM-DD`. The other choices, `created` and `modified`, accept UTC dates or RFC 3339 timestamps. The search does not inspect EXIF. For another page pass `next_offset` back as `offset`. Search returns 25 files by default, at most 100. Duplicate search returns 10 groups by default, at most 20. Positions may shift across catalog updates.
+`from` is inclusive and `until` exclusive. `filename` reads the first 10 characters of the file name as `YYYY-MM-DD`. The other choices, `created` and `modified`, accept UTC dates or RFC 3339 timestamps. EXIF capture time does not affect these date filters. For another page pass `next_offset` back as `offset`. Search returns 25 files by default, at most 100. Duplicate search returns 10 groups by default, at most 20. Positions may shift across catalog updates.
 
 For full reads, `size` counts original bytes, from 1 to 65,536, with a default of 16,384. Decode each `data_base64` value separately. Append the bytes in order. Until `eof` is true, send `next_offset` as the next `offset` and the first response's `version` with every request. Check the final byte count against `total_bytes`. If the version changed, discard partial output and restart after the catalog refreshes.
 

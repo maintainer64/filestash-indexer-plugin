@@ -21,21 +21,28 @@ type smartAsset struct {
 }
 
 const (
-	smartYunet = "face_detection_yunet_2023mar.onnx"
-	smartSface = "face_recognition_sface_2021dec_int8.onnx"
-	smartNano  = "object_detection_nanodet_2022nov.onnx"
-	smartClip  = "model_uint8.onnx"
-	smartDLL   = "onnxruntime.dll"
+	smartVisionModel = "clip-vit-b32-vision-uint8.onnx"
+	smartTextModel   = "clip-multilingual-text-uint8.onnx"
+	smartTextVocab   = "clip-multilingual-vocab.txt"
+	smartTextDense   = "clip-multilingual-dense.safetensors"
+	smartYunet       = "face_detection_yunet_2023mar.onnx"
+	smartAura        = "auraface-v1.onnx"
+	smartDLL         = "onnxruntime.dll"
 )
 
 var smartAssets = map[string]smartAsset{
-	smartYunet: {smartYunet, "https://huggingface.co/opencv/face_detection_yunet/resolve/3cc26e7f1014a5ee5d74a42acee58bafc9d0a310/" + smartYunet, "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4", 232589},
-	smartSface: {smartSface, "https://huggingface.co/opencv/face_recognition_sface/resolve/3d7082438a6e4551e840c9b2bb60b71e8da4b524/" + smartSface, "2b0e941e6f16cc048c20aee0c8e31f569118f65d702914540f7bfdc14048d78a", 9896933},
-	smartNano:  {smartNano, "https://huggingface.co/opencv/object_detection_nanodet/resolve/5bfd47077350a726ad440dd7bd1e1e35e8ebcfb2/" + smartNano, "4b82da9944b88577175ee23a459dce2e26e6e4be573def65b1055dc2d9720186", 3800954},
-	smartClip:  {smartClip, "https://huggingface.co/onnx-community/TinyCLIP-ViT-8M-16-Text-3M-YFCC15M-ONNX/resolve/9463a9c508a344c837ffefe9d724f3827bf2dc79/onnx/" + smartClip, "10921310ddef06557ec1598d1260470a0a4db53f70ffe0deb60b946dcad6d27a", 24281512},
-	smartDLL:   {smartDLL, "https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-win-x64-1.22.0.zip", "579b636403983254346a5c1d80bd28f1519cd1e284cd204f8d4ff41f8d711559", 12418080},
+	smartVisionModel: {smartVisionModel, "https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/6b7c523703ae26e39be4b03774966f8571c7f523/onnx/vision_model_quantized.onnx", "583fd1110a514667812fee7d684952aaf82a99b959760c8d7dca7e0ab9839299", 89117001},
+	smartTextModel:   {smartTextModel, "https://huggingface.co/sentence-transformers/clip-ViT-B-32-multilingual-v1/resolve/58edf8cada9e398793dca955574a48cbb7f18be2/onnx/model_quint8_avx2.onnx", "fbc8fbeaa5237d96bd1bf430057c70d34de8334a463e933a5faa305f6caeed9c", 135377779},
+	smartTextVocab:   {smartTextVocab, "https://huggingface.co/sentence-transformers/clip-ViT-B-32-multilingual-v1/resolve/58edf8cada9e398793dca955574a48cbb7f18be2/vocab.txt", "fe0fda7c425b48c516fc8f160d594c8022a0808447475c1a7c6d6479763f310c", 995526},
+	smartTextDense:   {smartTextDense, "https://huggingface.co/sentence-transformers/clip-ViT-B-32-multilingual-v1/resolve/58edf8cada9e398793dca955574a48cbb7f18be2/2_Dense/model.safetensors", "d12568dc7300970a4d3dbb49068ad16cd89b99840b74b026f8e48071e9414f74", 1572984},
+	smartYunet:       {smartYunet, "https://huggingface.co/opencv/face_detection_yunet/resolve/3cc26e7f1014a5ee5d74a42acee58bafc9d0a310/" + smartYunet, "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4", 232589},
+	smartAura:        {smartAura, "https://huggingface.co/fal/AuraFace-v1/resolve/af6d057c9b0ec4071d4c49c80e3539258798b609/glintr100.onnx", "a7933ea5330113b01c9b60351d8f4c33003f145d8470ac5f0e52ee2effe25c60", 260694151},
+	smartDLL:         {smartDLL, "https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-win-x64-1.22.0.zip", "579b636403983254346a5c1d80bd28f1519cd1e284cd204f8d4ff41f8d711559", 12418080},
 }
-var smartFiles = map[string][]string{"faces": {smartDLL, smartYunet, smartSface}, "objects": {smartDLL, smartNano}, "semantic": {smartDLL, smartClip}}
+var smartFiles = map[string][]string{
+	"faces":       {smartDLL, smartYunet, smartAura},
+	"description": {smartDLL, smartVisionModel, smartTextVocab, smartTextDense, smartTextModel},
+}
 
 func privateSmartDir(dir string) bool {
 	if !filepath.IsAbs(dir) {
@@ -45,7 +52,7 @@ func privateSmartDir(dir string) bool {
 	return err == nil && st.IsDir() && !isLink(st)
 }
 func smartReady(dir string) map[string]bool {
-	out := map[string]bool{"similar": true, "faces": false, "objects": false, "semantic": false, "places": false}
+	out := map[string]bool{"similar": true, "faces": false, "description": false, "places": false}
 	if !privateSmartDir(dir) {
 		return out
 	}

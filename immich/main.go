@@ -20,6 +20,8 @@ func main() {
 	thumbs := flags.String("thumbnails", "", "Filestash thumbnails-v1")
 	stage := flags.String("upload-stage", "", "Private temporary folder on library volume")
 	state := flags.String("upload-state", "", "Private service data directory for upload receipts")
+	photoFile := flags.String("photo-search-token-file", "", "optional dedicated loopback ranking token, enables shared photo features")
+	indexPort := flags.Int("indexer-port", 8335, "local indexer port for photo search")
 	adminToken := flags.String("admin-token", "", "Local Filestash control credential file")
 	var cfg viewConfig
 	flags.StringVar(&cfg.externalURL, "external-url", "", "HTTPS origin (required for serve) of the mobile API")
@@ -52,6 +54,15 @@ func main() {
 			log.Fatal(err)
 		}
 	}
+	if *photoFile != "" {
+		v.photos, err = newRankingClient(c.(*catalogReader), *photoFile, *indexPort)
+		if err != nil {
+			log.Fatal("invalid photo search configuration")
+		}
+		if _, err = v.photos.enabled(context.Background()); err != nil {
+			log.Fatal("shared photo index unavailable")
+		}
+	}
 	if *stage != "" || *state != "" {
 		v.uploads, err = openUploads(c.(*catalogReader), *stage, *state)
 		if err != nil {
@@ -66,6 +77,9 @@ func main() {
 		token, err := readAdminToken(*adminToken)
 		if err != nil {
 			log.Fatal("admin credential unavailable")
+		}
+		if v.photos != nil && token == v.photos.key {
+			log.Fatal("use a separate photo search token")
 		}
 		if os.Args[1] == "serve" {
 			control := http.Server{Addr: adminListen, Handler: v.adminHandler(token), ReadTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8192}

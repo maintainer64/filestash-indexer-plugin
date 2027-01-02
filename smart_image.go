@@ -155,18 +155,18 @@ type smartTensor struct {
 	ints   []int64
 }
 type smartEngine struct {
-	dir   string
-	ort   ortRuntime
-	cpu   cpuTimes
-	texts [][]float32
+	dir       string
+	ort       ortRuntime
+	cpu       cpuTimes
+	textModel *multilingualText
 }
 
 func newSmartEngine(dir string) *smartEngine { return &smartEngine{dir: dir} }
-func (e *smartEngine) close()                { e.ort.close(); e.texts = nil }
+func (e *smartEngine) close()                { e.ort.close(); e.textModel = nil }
 
 type smartResult struct {
-	tags   map[string]float64
 	faces  [][]float32
+	boxes  [][4]float64
 	vector []float32
 	hash   int64
 }
@@ -175,98 +175,12 @@ func (e *smartEngine) analyze(p *smartImage, m string) (r smartResult, err error
 	switch m {
 	case "similar":
 		r.hash = p.phash()
-	case "objects":
-		r.tags, err = e.objects(p)
-	case "semantic":
-		r.vector, r.tags, err = e.semantic(p)
 	case "faces":
-		r.faces, err = e.faces(p)
+		r.faces, r.boxes, err = e.faces(p)
+	case "description":
+		r.vector, err = e.encodeSearchImage(p)
 	default:
 		err = badQuery
 	}
 	return
-}
-
-// NanoDet outputs class probabilities per anchor. Retain one maximum
-// per class. Overlapping detections never increase the tag weight.
-func (e *smartEngine) objects(p *smartImage) (map[string]float64, error) {
-	t := p.tensor("input.1", 416, p.resize(416, false), true, [3]float32{103.53, 116.28, 123.675}, [3]float32{1 / 57.375, 1 / 57.12, 1 / 58.395})
-	out, err := e.ort.infer(e.dir, smartNano, []smartTensor{t}, []string{"792", "814", "836"})
-	if err != nil {
-		return nil, err
-	}
-	tags := map[string]float64{}
-	for _, row := range out {
-		if len(row)%80 != 0 {
-			return nil, errors.New("invalid detector output")
-		}
-		for i, x := range row {
-			if x >= .42 && x <= 1 {
-				tag := smartCOCO[i%80]
-				tags[tag] = max(tags[tag], float64(x))
-			}
-		}
-	}
-	return tags, nil
-}
-
-// The prompt list is fixed, so compute its embeddings once per session.
-// A placeholder image/text satisfies the combined graph's required inputs.
-func (e *smartEngine) semantic(p *smartImage) ([]float32, map[string]float64, error) {
-	img := p.tensor("pixel_values", 224, p.resize(224, true), false,
-		[3]float32{255 * .48145466, 255 * .4578275, 255 * .40821073},
-		[3]float32{1 / (255 * .26862954), 1 / (255 * .26130258), 1 / (255 * .27577711)})
-	if e.texts == nil {
-		var prompts [][]float32
-		for start := 0; start < len(smartPrompts); start += 16 {
-			batch := smartPrompts[start:min(start+16, len(smartPrompts))]
-			ids, mask := make([]int64, len(batch)*16), make([]int64, len(batch)*16)
-			for i, row := range batch {
-				copy(ids[i*16:], row.ids)
-				for j := range row.ids {
-					mask[i*16+j] = 1
-				}
-			}
-			shape := []int64{int64(len(batch)), 16}
-			out, err := e.ort.infer(e.dir, smartClip, []smartTensor{img, {name: "input_ids", ints: ids, shape: shape}, {name: "attention_mask", ints: mask, shape: shape}}, []string{"text_embeds"})
-			if err != nil {
-				return nil, nil, err
-			}
-			if len(out[0]) != 512*len(batch) {
-				return nil, nil, errors.New("unexpected text vector size")
-			}
-			for i := range batch {
-				v, err := unitVector(out[0][512*i:512*(i+1)], 512)
-				if err != nil {
-					return nil, nil, err
-				}
-				prompts = append(prompts, v)
-			}
-		}
-		e.texts = prompts
-	}
-	out, err := e.ort.infer(e.dir, smartClip, []smartTensor{img, {name: "input_ids", shape: []int64{1, 2}, ints: []int64{49406, 49407}}, {name: "attention_mask", shape: []int64{1, 2}, ints: []int64{1, 1}}}, []string{"image_embeds"})
-	if err != nil {
-		return nil, nil, err
-	}
-	v, err := unitVector(out[0], 512)
-	if err != nil {
-		return nil, nil, err
-	}
-	scores := make([]float64, len(e.texts))
-	for i, t := range e.texts {
-		scores[i] = dotVector(t, v)
-	}
-	// Leave uncertain images unlabelled. These cosine scores are rankings,
-	// not probabilities or verified facts.
-	sorted := slices.Clone(scores)
-	slices.Sort(sorted)
-	cutoff := max(.18, sorted[len(scores)-1]-.032, sorted[len(scores)/2]+.025, sorted[len(scores)-3])
-	tags := map[string]float64{}
-	for i, score := range scores {
-		if score >= cutoff && smartPrompts[i].label != "" {
-			tags[smartPrompts[i].label] = score
-		}
-	}
-	return v, tags, nil
 }

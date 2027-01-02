@@ -228,7 +228,7 @@ func (c *catalog) saveSettings(ctx context.Context, next indexOptions) error {
 		}
 		// The cache can have been cleared independently, leaving no preview
 		// receipts to fire removal triggers for newly excluded files.
-		for _, table := range []string{"smart_jobs", "smart_faces", "smart_exif", "smart_tags", "smart_vectors", "smart_hash"} {
+		for _, table := range []string{"smart_jobs", "smart_faces", "smart_exif", "smart_tags", "smart_vectors", "smart_hash", "search_vectors"} {
 			if _, err = tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE NOT EXISTS(SELECT 1 FROM files WHERE thumb<>'' AND thumb="+table+".thumb)"); err != nil {
 				return err
 			}

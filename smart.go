@@ -20,8 +20,7 @@ type smartConfig struct {
 	EXIF        bool `json:"exif"`
 	Places      bool `json:"places"`
 	Faces       bool `json:"faces"`
-	Objects     bool `json:"objects"`
-	Semantic    bool `json:"semantic"`
+	Description bool `json:"description"`
 	Similar     bool `json:"similar"`
 	Paused      bool `json:"paused"`
 	ManualOnly  bool `json:"manual_only"`
@@ -30,7 +29,9 @@ type smartConfig struct {
 	IdleMinutes int  `json:"idle_minutes"`
 }
 
-func (s smartConfig) enabled() bool { return s.EXIF || s.Faces || s.Objects || s.Semantic || s.Similar }
+func (s smartConfig) enabled() bool {
+	return s.EXIF || s.Faces || s.Description || s.Similar
+}
 func (s smartConfig) valid() bool {
 	return s.IntervalMS >= 250 && s.IntervalMS <= 60000 && s.IdleMinutes >= 1 && s.IdleMinutes <= 60 && (!s.Places || s.EXIF)
 }
@@ -38,10 +39,8 @@ func (s smartConfig) active(m string) bool {
 	switch m {
 	case "faces":
 		return s.Faces
-	case "objects":
-		return s.Objects
-	case "semantic":
-		return s.Semantic
+	case "description":
+		return s.Description
 	case "similar":
 		return s.Similar
 	}
@@ -57,6 +56,7 @@ type smartState struct {
 	ctx                 context.Context
 	wg                  sync.WaitGroup
 	busyUntil           atomic.Int64
+	requests            chan textRequest
 }
 
 func (c *catalog) smartSettings() smartConfig {
@@ -70,10 +70,14 @@ func (c *catalog) smartSettings() smartConfig {
 // A receipt is durable across restarts, and independent of the preview LRU.
 func (c *catalog) initSmart() error {
 	c.smart.wake = make(chan struct{}, 1)
+	c.smart.requests = make(chan textRequest, 1)
 	_, err := c.db.Exec(`
  CREATE INDEX IF NOT EXISTS smart_dirty_tree ON dirty(path) WHERE tree=1;
  CREATE TABLE IF NOT EXISTS smart_config (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS smart_modules(module TEXT PRIMARY KEY,version TEXT NOT NULL,active INTEGER NOT NULL);
+ -- Disable v0.6 tag jobs, including jobs pending at upgrade. The two
+ -- retired tables below remain only for cleanup and rollback compatibility.
+ UPDATE smart_modules SET active=0 WHERE module IN ('semantic','objects') AND active<>0;
  CREATE TABLE IF NOT EXISTS smart_jobs(thumb TEXT NOT NULL,module TEXT NOT NULL,version TEXT NOT NULL,
  state TEXT NOT NULL CHECK(state IN ('pending','done','missing','failed')), PRIMARY KEY(thumb,module));
  CREATE INDEX IF NOT EXISTS smart_due ON smart_jobs(state,module,thumb);
@@ -83,6 +87,9 @@ func (c *catalog) initSmart() error {
  CREATE TABLE IF NOT EXISTS smart_tags(thumb TEXT NOT NULL,module TEXT NOT NULL,tag TEXT NOT NULL,score REAL NOT NULL,PRIMARY KEY(thumb,module,tag));
  CREATE INDEX IF NOT EXISTS smart_tag ON smart_tags(tag,thumb);
  CREATE TABLE IF NOT EXISTS smart_hash(thumb TEXT PRIMARY KEY,hash INTEGER NOT NULL);
+ CREATE TABLE IF NOT EXISTS search_vectors(thumb TEXT PRIMARY KEY, vector BLOB NOT NULL);
+ CREATE TRIGGER IF NOT EXISTS search_vector_removed AFTER DELETE ON smart_jobs WHEN OLD.module='description' BEGIN
+ DELETE FROM search_vectors WHERE thumb=OLD.thumb; END;
  CREATE TABLE IF NOT EXISTS smart_vectors(thumb TEXT PRIMARY KEY,vector BLOB NOT NULL);
  CREATE TRIGGER IF NOT EXISTS smart_removed AFTER INSERT ON previews WHEN NEW.state='remove' BEGIN
  DELETE FROM smart_jobs WHERE thumb=NEW.key; DELETE FROM smart_tags WHERE thumb=NEW.key;
@@ -109,7 +116,7 @@ func (c *catalog) initSmart() error {
 	return c.setSmartSettings(cfg)
 }
 
-var smartVersions = map[string]string{"faces": "yunet23-sface8-1", "semantic": "tinyclip-u8-1", "similar": "phash-1", "objects": "nanodet-f32-1"}
+var smartVersions = map[string]string{"description": "multilingual-b32-u8-1", "faces": "yunet23-auraface1-1", "similar": "phash-1"}
 
 func (c *catalog) setSmartSettings(cfg smartConfig) error {
 	if !cfg.valid() {
@@ -133,7 +140,9 @@ func (c *catalog) setSmartSettings(cfg smartConfig) error {
 			return err
 		}
 		if cfg.active(m) {
-			if _, err = tx.Exec("UPDATE smart_jobs SET state='pending',version=? WHERE module=? AND version<>?", ver, m, ver); err != nil {
+			// In manual mode only resume work the owner already queued.
+			// A stale pending job cannot commit a result under the new version.
+			if _, err = tx.Exec("UPDATE smart_jobs SET state='pending',version=? WHERE module=? AND version<>? AND (NOT ? OR state='pending')", ver, m, ver, cfg.ManualOnly); err != nil {
 				return err
 			}
 		}
@@ -178,7 +187,7 @@ func (c *catalog) smartStatus(ctx context.Context) (smartStatus, error) {
 	s.Inference = runtime.GOOS == "windows" && runtime.GOARCH == "amd64"
 	s.Cache = c.smart.cache != nil
 	s.Ready = smartReady(c.smartDir)
-	if c.smart.cache == nil && (s.Config.Faces || s.Config.Objects || s.Config.Semantic || s.Config.Similar) {
+	if c.smart.cache == nil && (s.Config.Faces || s.Config.Description || s.Config.Similar) {
 		s.Error = "cache not configured (--smart-cache)"
 	}
 	err := c.db.QueryRowContext(ctx, `SELECT count(*) FILTER(WHERE n=0),count(*) FILTER(WHERE n=3),count(*) FILTER(WHERE n=2),count(*) FILTER(WHERE n=1)
@@ -258,15 +267,21 @@ func (c *catalog) smartWorker(ctx context.Context) {
 	defer engine.close()
 	var last time.Time
 	var throttle time.Time
+	var previous string
+	var embedding []byte
 	for ctx.Err() == nil {
 		cfg := c.smartSettings()
+		if !cfg.Description || (!last.IsZero() && time.Since(last) >= time.Duration(cfg.IdleMinutes)*time.Minute) {
+			previous, embedding = "", nil
+		}
 		if !last.IsZero() && time.Since(last) >= time.Duration(cfg.IdleMinutes)*time.Minute {
 			engine.close()
 			last = time.Time{}
 		}
 		var delay time.Duration
 		switch {
-		case cfg.Paused || !(cfg.Faces || cfg.Objects || cfg.Semantic || cfg.Similar):
+		case cfg.Paused || !(cfg.Faces || cfg.Description || cfg.Similar):
+			previous, embedding = "", nil
 			engine.close()
 			last = time.Time{}
 		case time.Now().Before(throttle):
@@ -296,6 +311,24 @@ func (c *catalog) smartWorker(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case req := <-c.smart.requests:
+			if req.ctx.Err() != nil || !c.smartSettings().Description {
+				req.reply <- nil
+				continue
+			}
+			if req.text != previous || len(embedding) == 0 {
+				v, err := engine.encodeSearchText(req.text)
+				last = time.Now()
+				if err != nil || len(v) != 512 {
+					c.smart.mu.Lock()
+					c.smart.failure = "description: text encoder failed"
+					c.smart.mu.Unlock()
+					req.reply <- nil
+					continue
+				}
+				previous, embedding = req.text, packVector(v)
+			}
+			req.reply <- embedding
 		case <-c.smart.wake:
 		case <-timer:
 		}
@@ -390,21 +423,16 @@ func (c *catalog) storeSmart(ctx context.Context, key, m, state string, r smartR
 		switch m {
 		case "faces":
 			err = storeFaces(ctx, tx, key, r.faces)
+			if err == nil {
+				err = storeFaceBoxes(ctx, tx, key, r.boxes)
+			}
+		case "description":
+			if len(r.vector) != 512 {
+				return errors.New("invalid image vector")
+			}
+			_, err = tx.ExecContext(ctx, "INSERT OR REPLACE INTO search_vectors VALUES(?,?)", key, packVector(r.vector))
 		case "similar":
 			_, err = tx.ExecContext(ctx, "INSERT OR REPLACE INTO smart_hash VALUES(?,?)", key, r.hash)
-		case "semantic", "objects":
-			if m == "semantic" {
-				_, err = tx.ExecContext(ctx, "INSERT OR REPLACE INTO smart_vectors VALUES(?,?)", key, packVector(r.vector))
-			}
-			if err == nil {
-				_, err = tx.ExecContext(ctx, "DELETE FROM smart_tags WHERE thumb=? AND module=?", key, m)
-			}
-			for tag, score := range r.tags {
-				if err != nil {
-					break
-				}
-				_, err = tx.ExecContext(ctx, "INSERT INTO smart_tags VALUES(?,?,?,?)", key, m, tag, score)
-			}
 		}
 		if err != nil {
 			return err

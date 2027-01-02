@@ -12,13 +12,12 @@ import (
 )
 
 type searchInput struct {
-	Smart      string `json:"smart,omitempty" jsonschema:"All tag keywords in Russian. Requires semantic permission. Up to 8 words."`
 	PersonName string `json:"person_name,omitempty" jsonschema:"Case-insensitive substring of an assigned person name. Requires faces permission."`
 	Person     *int64 `json:"person,omitempty" jsonschema:"Visible person group ID from a search result. Requires faces permission."`
 	Place      string `json:"place,omitempty" jsonschema:"City substring or country code. Requires locations permission."`
 	Similar    string `json:"similar,omitempty" jsonschema:"Find near matches for a relative photo path with smart.similar. Requires semantic permission."`
 	Folder     string `json:"folder,omitempty" jsonschema:"Optional relative folder using forward slashes. Exact case."`
-	Q          string `json:"q,omitempty" jsonschema:"Case-insensitive path substring, e.g. 2026-09-."`
+	Q          string `json:"q,omitempty" jsonschema:"Path substring or photo description. Only granted visual, people and location features participate."`
 	Kind       string `json:"kind,omitempty" jsonschema:"photo, video, document, other or all."`
 	Sort       string `json:"sort,omitempty" jsonschema:"created (default), modified, path or size."`
 	Order      string `json:"order,omitempty" jsonschema:"desc (default) or asc."`
@@ -50,9 +49,6 @@ func (r mcpReader) search(ctx context.Context, _ *mcp.CallToolRequest, in search
 		"folder": {in.Folder}, "q": {in.Q}, "kind": {in.Kind}, "sort": {in.Sort}, "order": {in.Order},
 		"time_field": {in.TimeField}, "from": {in.From}, "until": {in.Until},
 		"recursive": {strconv.FormatBool(!in.DirectOnly)}, "limit": {strconv.Itoa(in.Limit + 1)}, "offset": {strconv.Itoa(in.Offset)},
-	}
-	if in.Smart != "" {
-		q.Set("smart", in.Smart)
 	}
 	if in.PersonName != "" {
 		q.Set("person_name", in.PersonName)
@@ -178,7 +174,7 @@ func (r mcpReader) status(ctx context.Context, _ *mcp.CallToolRequest, _ struct{
 	allowed := smartForGrant(r.catalog.smartSettings(), grant)
 	result.Faces = allowed.Faces
 	result.Locations = allowed.EXIF
-	result.Semantic = allowed.Semantic || allowed.Objects || allowed.Similar
+	result.Semantic = allowed.Description || allowed.Similar
 	result.Expires = grant.Expires
 	result.Watching = r.catalog.observed.watching.Load()
 	err = r.catalog.db.QueryRowContext(ctx, `SELECT count(*),coalesce(sum(size),0),
