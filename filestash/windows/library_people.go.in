@@ -34,24 +34,56 @@ type libraryPeople struct {
 	Truncated bool              `json:"truncated,omitempty"`
 }
 type portraitChange struct {
-	ID     int64   `json:"id"`
-	Action string  `json:"action"`
-	Name   *string `json:"name,omitempty"`
-	Target int64   `json:"target,omitempty"`
-	Path   string  `json:"path,omitempty"`
+	ID      int64   `json:"id"`
+	Action  string  `json:"action"`
+	Name    *string `json:"name,omitempty"`
+	Target  int64   `json:"target,omitempty"`
+	Path    string  `json:"path,omitempty"`
+	Sources []int64 `json:"sources,omitempty"`
 }
 
-func (v portraitChange) valid() bool {
+func (v *portraitChange) decode(raw []byte) bool {
+	*v = portraitChange{}
+	// Every action has exactly three fields: action, id and its own argument.
+	// Reject repeated keys and even zero-valued options for another action.
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if start, err := dec.Token(); err != nil || start != json.Delim('{') {
+		return false
+	}
+	fields := map[string]any{"action": &v.Action, "id": &v.ID, "name": &v.Name, "path": &v.Path, "target": &v.Target, "sources": &v.Sources}
+	for range 3 {
+		key, err := dec.Token()
+		name, ok := key.(string)
+		if err != nil || !ok || fields[name] == nil || dec.Decode(fields[name]) != nil {
+			return false
+		}
+		delete(fields, name)
+	}
+	if end, err := dec.Token(); err != nil || end != json.Delim('}') || dec.Decode(new(any)) != io.EOF {
+		return false
+	}
 	if v.ID <= 0 || v.ID > 1<<53-1 {
 		return false
 	}
 	switch v.Action {
 	case "rename":
-		return v.Target == 0 && v.Path == "" && v.Name != nil && utf8.RuneCountInString(*v.Name) <= 64 && strings.IndexFunc(*v.Name, unicode.IsControl) < 0
+		return v.Name != nil && utf8.RuneCountInString(*v.Name) <= 64 && strings.IndexFunc(*v.Name, unicode.IsControl) < 0
 	case "cover":
-		return v.Target == 0 && v.Name == nil && len(v.Path) <= 4096 && validPortraitPath(v.Path)
+		return len(v.Path) <= 4096 && validPortraitPath(v.Path)
 	case "merge":
-		return v.Name == nil && v.Path == "" && v.Target > 0 && v.Target <= 1<<53-1 && v.Target != v.ID
+		return v.Target > 0 && v.Target <= 1<<53-1 && v.Target != v.ID
+	case "merge_many":
+		if len(v.Sources) < 1 || len(v.Sources) > 50 {
+			return false
+		}
+		seen := map[int64]bool{v.ID: true}
+		for _, id := range v.Sources {
+			if id <= 0 || id > 1<<53-1 || seen[id] {
+				return false
+			}
+			seen[id] = true
+		}
+		return true
 	}
 	return false
 }
@@ -145,9 +177,7 @@ func FileLibraryPeople(app *App, w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<10))
-		dec := json.NewDecoder(bytes.NewReader(raw))
-		dec.DisallowUnknownFields()
-		if r.URL.RawQuery != "" || err != nil || !utf8.Valid(raw) || dec.Decode(&op) != nil || dec.Decode(new(any)) != io.EOF || !op.valid() {
+		if r.URL.RawQuery != "" || err != nil || !utf8.Valid(raw) || !op.decode(raw) {
 			w.WriteHeader(400)
 			return
 		}
@@ -172,21 +202,23 @@ func FileLibraryPeople(app *App, w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == "POST" {
-		visible, target := false, op.Target == 0
+		required := map[int64]bool{op.ID: true}
+		if op.Target != 0 {
+			required[op.Target] = true
+		}
+		for _, id := range op.Sources {
+			required[id] = true
+		}
 		for _, p := range out.People {
-			if p.ID == op.ID || p.ID == op.Target {
+			if required[p.ID] {
 				if libraryStat(app, p.Cover) == nil {
 					w.WriteHeader(409)
 					return
 				}
-				if p.ID == op.ID {
-					visible = true
-				} else {
-					target = true
-				}
+				delete(required, p.ID)
 			}
 		}
-		if !visible || !target {
+		if len(required) != 0 {
 			w.WriteHeader(409)
 			return
 		}

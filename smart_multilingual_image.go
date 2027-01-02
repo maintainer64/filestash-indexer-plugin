@@ -68,8 +68,8 @@ func (f searchImageFilter) sample(src [][3]float32, stride int) [3]float32 {
 }
 
 func searchImageTensor(p *smartImage) (smartTensor, error) {
-	if p == nil || p.w < 1 || p.h < 1 || p.w > 400 || p.h > 400 || len(p.rgb) != p.w*p.h {
-		return smartTensor{}, errors.New("invalid search thumbnail")
+	if p == nil || p.w < 1 || p.h < 1 || p.w > frameEdge || p.h > frameEdge || len(p.rgb) != p.w*p.h {
+		return smartTensor{}, errors.New("invalid search image")
 	}
 	const n = searchImageSize
 	horizontal := searchImageFilters(p.w, min(p.w, p.h))

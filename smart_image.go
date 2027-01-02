@@ -16,6 +16,17 @@ type smartImage struct {
 func smartPixels(src image.Image) *smartImage {
 	b := src.Bounds()
 	p := &smartImage{w: b.Dx(), h: b.Dy(), rgb: make([][3]float32, b.Dx()*b.Dy())}
+	// A 1600px JPEG can have 2.56 million samples. Avoid allocating a
+	// color.Color interface per pixel for Go's normal JPEG output types.
+	if src, ok := src.(*image.YCbCr); ok {
+		for y := range p.h {
+			for x := range p.w {
+				r, g, b, _ := src.YCbCrAt(b.Min.X+x, b.Min.Y+y).RGBA()
+				p.rgb[y*p.w+x] = [3]float32{float32(r >> 8), float32(g >> 8), float32(b >> 8)}
+			}
+		}
+		return p
+	}
 	for y := 0; y < p.h; y++ {
 		for x := 0; x < p.w; x++ {
 			r, g, b, _ := src.At(b.Min.X+x, b.Min.Y+y).RGBA()

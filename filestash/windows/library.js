@@ -272,7 +272,8 @@ function peopleGallery(find, select, denied) {
         if (Number.isSafeInteger(group.count)) node.append(el("small", fmt(group.count) + " фото"));
         return node;
     }
-    function picker(node, pick, exclude) {
+    const maxSources = 50;
+    function picker(node, pick, exclude, chosen) {
         const search = el("input"), grid = el("div"), pages = el("div");
         pages.className = "people-actions";
         search.type = "search";
@@ -290,7 +291,17 @@ function peopleGallery(find, select, denied) {
                 grid.scrollTop = 0;
                 pages.replaceChildren();
                 if (!matches.length) grid.append(el("small", "Нет совпадений"));
-                for (const group of matches.slice(offset, offset + limit)) grid.append(card(group, pick));
+                const page = matches.slice(offset, offset + limit);
+                function mark() {
+                    for (const [i, group] of page.entries()) {
+                        const active = chosen.has(group.id);
+                        grid.children[i].setAttribute("aria-pressed", String(active));
+                        grid.children[i].disabled = !active && chosen.size >= maxSources;
+                    }
+                }
+                const choose = chosen ? group => { pick(group); mark(); } : pick;
+                for (const group of page) grid.append(card(group, choose));
+                if (chosen) mark();
                 if (offset) pages.append(action("Назад", () => show(offset - limit)));
                 if (offset + limit < matches.length) pages.append(action("Дальше", () => show(offset + limit)));
                 pages.hidden = !pages.childElementCount;
@@ -344,8 +355,8 @@ function peopleGallery(find, select, denied) {
                 if (current.aborted) return;
                 if (["401","403"].includes(e.message)) return denied(e);
                 if (["400","404","409","422"].includes(e.message)) {
-                    error.textContent = body.action === "merge" ?
-                        "Группы не объединены. Нельзя объединять лица с одного кадра или из разных версий распознавания. Обновите список и проверьте выбор." :
+                    error.textContent = ["merge", "merge_many"].includes(body.action) ?
+                        "Ни одна группа не объединена. Нельзя объединять лица с одного кадра или из разных версий распознавания. Обновите список и проверьте выбор." :
                         "Изменение отклонено. Проверьте выбор и обновите список.";
                 } else error.textContent = "Не удалось подтвердить сохранение. Обновите список перед повторной попыткой.";
             } finally {
@@ -358,6 +369,8 @@ function peopleGallery(find, select, denied) {
         dialog.append(form);
         if (!dialog.open) dialog.showModal();
         (content.querySelector("input") || cancel).focus();
+        dialog.scrollTop = 0;
+        return controls;
     }
     function rename(group) {
         const content = el("div"), name = el("input");
@@ -384,13 +397,53 @@ function peopleGallery(find, select, denied) {
         }, source.id);
         modal("В какую группу перенести фотографии?", content);
     }
+    function mergeMany(target) {
+        // Selection survives filtering, paging and review, but never closing the dialog.
+        const chosen = new Map();
+        function destination() {
+            const row = card(target);
+            row.classList.add("people-destination");
+            row.prepend(el("small", "Останется эта группа"));
+            return row;
+        }
+        function choose() {
+            const content = el("div"), count = el("small"), next = action("Проверить", review);
+            count.setAttribute("role", "status");
+            next.className = "people-next";
+            function update() {
+                count.textContent = "Выбрано групп — " + chosen.size + " из " + maxSources;
+                next.disabled = !chosen.size;
+            }
+            content.append(destination());
+            picker(content, group => {
+                if (chosen.has(group.id)) chosen.delete(group.id);
+                else if (chosen.size < maxSources) chosen.set(group.id, group);
+                update();
+            }, target.id, chosen);
+            update();
+            const controls = modal("Выберите портреты этого же человека", content);
+            controls.prepend(count);
+            controls.append(next);
+        }
+        function review() {
+            const content = el("div"), grid = el("div");
+            grid.className = "people-grid";
+            for (const group of chosen.values()) grid.append(card(group));
+            content.append(destination(), el("strong", "Добавится групп — " + chosen.size), grid,
+                el("p", "Объединение затронет всех пользователей. Файлы останутся на месте. Автоматической отмены нет."),
+                action("Изменить выбор", choose));
+            modal("Объединить группы?", content, "Объединить",
+                () => ({action:"merge_many", id:target.id, sources:[...chosen.keys()]}));
+        }
+        choose();
+    }
     function profile(group) {
         clear(shelf);
         const controls = el("div");
         controls.className = "people-actions";
         controls.append(action("Все люди", () => select(null)), action(group.name ? "Переименовать" : "Дать имя", () => rename(group)));
         if (directory.people.some(other => other.id !== group.id))
-            controls.append(action("Объединить…", () => merge(group)));
+            controls.append(action("Объединить…", () => merge(group)), action("Добавить группы…", () => mergeMany(group)));
         shelf.append(card(group), controls, el("small", "Имя и обложка общие для всех пользователей." +
             (validBox(group.box) ? " Для смены обложки выберите «На обложку» под нужным снимком." : "")));
     }

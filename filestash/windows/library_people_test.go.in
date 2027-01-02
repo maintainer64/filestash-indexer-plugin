@@ -3,15 +3,38 @@ package files
 import (
 	"crypto/sha256"
 	"fmt"
-	. "github.com/mickael-kerjean/filestash/server/pkg/core"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+
+	. "github.com/mickael-kerjean/filestash/server/pkg/core"
 )
+
+func TestPortraitBatchShape(t *testing.T) {
+	var op portraitChange
+	var ids []string
+	for i := 2; i <= 52; i++ {
+		ids = append(ids, strconv.Itoa(i))
+		raw := `{"action":"merge_many","id":1,"sources":[` + strings.Join(ids, ",") + `]}`
+		if op.decode([]byte(raw)) != (len(ids) <= 50) {
+			t.Fatalf("unexpected result for %d source IDs", len(ids))
+		}
+	}
+	for _, part := range []string{
+		`[]`, `null`, `[0]`, `[-1]`, `[1]`, `[2,2]`, `[2,1]`, `[2.5]`, `["2"]`,
+		`[9007199254740992]`, `[2],"target":0`, `[2],"name":null`, `[2],"path":""`,
+		`[2],"sources":[4]`, `[2],"oops":1`, `[2]}{}`,
+	} {
+		if op.decode([]byte(`{"action":"merge_many","id":1,"sources":` + part + `}`)) {
+			t.Errorf("accepted invalid batch argument %s", part)
+		}
+	}
+}
 
 func TestPortraitLibrary(t *testing.T) {
 	t.Setenv("FILESTASH_HOST", "files.example.org")
@@ -34,6 +57,7 @@ func TestPortraitLibrary(t *testing.T) {
 	prev := libraryHTTP
 	t.Cleanup(func() { libraryHTTP = prev })
 	writes := 0
+	var lastPost string
 	want := fmt.Sprintf("%x", sha256.Sum256([]byte(dir)))
 	activeRoot := want
 	libraryHTTP = &http.Client{Transport: catalogTransport(func(req *http.Request) (*http.Response, error) {
@@ -42,10 +66,21 @@ func TestPortraitLibrary(t *testing.T) {
 		}
 		if req.Method == "POST" {
 			writes++
+			raw, err := io.ReadAll(req.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lastPost = string(raw)
 		}
 		header := http.Header{}
 		header.Set("X-Indexer-Root-SHA256", activeRoot)
-		return &http.Response{StatusCode: 200, Header: header, Body: io.NopCloser(strings.NewReader(`{"people":[{"id":1,"name":"One","cover":"a.jpg","count":2,"box":[0,0,1,1],"secret":"excluded"},{"id":2,"cover":"a.jpg","count":1,"box":[0,0,1,1]},{"id":3,"cover":"../bad","count":1,"box":[0,0,1,1]}]}`))}, nil
+		return &http.Response{StatusCode: 200, Header: header, Body: io.NopCloser(strings.NewReader(`{"people":[
+			{"id":1,"name":"One","cover":"a.jpg","count":2,"box":[0,0,1,1],"secret":"excluded"},
+			{"id":2,"cover":"a.jpg","count":1,"box":[0,0,1,1]},
+			{"id":3,"cover":"../bad","count":1,"box":[0,0,1,1]},
+			{"id":4,"cover":"a.jpg","count":1,"box":[0,0,1,1]},
+			{"id":5,"cover":"gone.jpg","count":1,"box":[0,0,1,1]}
+		]}`))}, nil
 	})}
 	call := func(body, origin string, code int) {
 		t.Helper()
@@ -75,10 +110,22 @@ func TestPortraitLibrary(t *testing.T) {
 	const origin = "https://files.example.org"
 	const rename = `{"action":"rename","id":1,"name":"Маша"}`
 	const merge = `{"action":"merge","id":1,"target":2}`
+	const batch = `{"action":"merge_many","id":1,"sources":[4,2]}`
 	call("", "", 200)
 	call(rename, origin, 200)
 	call(merge, origin, 200)
 	call(`{"action":"cover","id":1,"path":"a.jpg"}`, origin, 200)
+	call(batch, origin, 200)
+	if writes != 4 || lastPost != `{"id":1,"action":"merge_many","sources":[4,2]}` {
+		t.Fatalf("expected one batch preserving destination and order, got %d total writes, last %s", writes, lastPost)
+	}
+	call(batch, "https://other.example.org", 403)
+	call(`{"action":"merge_many","id":1,"sources":[4,2,3]}`, origin, 409)
+	call(`{"action":"merge_many","id":1,"sources":[4,2,5]}`, origin, 409)
+	call(`{"action":"merge_many","id":5,"sources":[4,2]}`, origin, 409)
+	call(`{"action":"merge_many","id":9,"sources":[4,2]}`, origin, 409)
+	call(`{"action":"merge_many","id":1,"sources":[4,2,4]}`, origin, 400)
+	call(`{"action":"merge","id":1,"target":2,"sources":[4]}`, origin, 400)
 	call(rename, "https://other.example.org", 403)
 	call(rename, "", 403)
 	call(`{"action":"ignore","id":1}`, origin, 400)
@@ -87,13 +134,16 @@ func TestPortraitLibrary(t *testing.T) {
 	call(`{"action":"rename","id":1,"name":"X","extra":1}`, origin, 400)
 	app.Share.Id = "share"
 	call(rename, origin, 403)
+	call(batch, origin, 403)
 	app.Share.Id = ""
 	app.Session["path"] = "/limited/"
 	call(merge, origin, 403)
+	call(batch, origin, 403)
 	app.Session["path"] = "/"
 	activeRoot = "different"
 	call(merge, origin, 503)
-	if writes != 3 {
+	call(batch, origin, 503)
+	if writes != 4 {
 		t.Fatalf("unexpected edits %d", writes)
 	}
 }

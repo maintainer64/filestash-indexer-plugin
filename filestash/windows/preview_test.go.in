@@ -16,6 +16,12 @@ func TestPreview(t *testing.T) {
 	if err := heic.Encode(&b, image.NewRGBA(image.Rect(0, 0, 640, 320))); err != nil {
 		t.Fatal(err)
 	}
+	small, frame, err := render(b.Bytes(), thumb, "image/heic", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkJPEGSize(t, small, 400, 200)
+	checkJPEGSize(t, frame, 640, 320)
 	for _, q := range []string{"&thumbnail=true", "&size=1920", "&size=800", "&name=Test.HEIC"} {
 		req := httptest.NewRequest("GET", "/api/files/cat?path=/Test.HEIC"+q, nil)
 		var w http.ResponseWriter = httptest.NewRecorder()
@@ -54,12 +60,45 @@ func TestPreview(t *testing.T) {
 		t.Fatal("expected two variants")
 	}
 }
+
+func checkJPEGSize(t *testing.T, data []byte, w, h int) {
+	t.Helper()
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(data))
+	if err != nil || cfg.Width != w || cfg.Height != h {
+		t.Fatalf("expected %dx%d JPEG, got %v (%v)", w, h, cfg, err)
+	}
+}
+
+func TestTransientFrame(t *testing.T) {
+	var raw bytes.Buffer
+	if err := jpeg.Encode(&raw, image.NewGray(image.Rect(0, 0, 2000, 1000)), nil); err != nil {
+		t.Fatal(err)
+	}
+	// APP1 with EXIF orientation 6 (90° clockwise).
+	input := append([]byte{0xff, 0xd8, 0xff, 0xe1, 0x00, 0x22}, []byte("Exif\x00\x00II*\x00\x08\x00\x00\x00\x01\x00\x12\x01\x03\x00\x01\x00\x00\x00\x06\x00\x00\x00\x00\x00\x00\x00")...)
+	input = append(input, raw.Bytes()[2:]...)
+	small, frame, err := render(input, thumb, "image/jpeg", true)
+	if err != nil || len(frame) > 2<<20 || bytes.Contains(frame, []byte("Exif")) {
+		t.Fatal("unexpected JPEG metadata or size", err)
+	}
+	checkJPEGSize(t, small, 200, 400)
+	checkJPEGSize(t, frame, 800, 1600)
+	for _, tc := range []struct {
+		src     []byte
+		size    int
+		enabled bool
+	}{{input, thumb, false}, {input, screen, true}, {small, thumb, true}} {
+		if _, extra, e := render(tc.src, tc.size, "image/jpeg", tc.enabled); e != nil || extra != nil {
+			t.Fatal("unexpected frame", e)
+		}
+	}
+}
 func TestBadInput(t *testing.T) {
 	if valid(image.Config{Width: 32768, Height: 32768}) || valid(image.Config{Width: 0, Height: 1}) {
 		t.Fatal("invalid limits")
 	}
 	for _, in := range []string{"", "broken", "0000ftypheic"} {
-		if _, err := render([]byte(in), thumb, "image/heic"); err == nil {
+		if _, _, err := render([]byte(in), thumb, "image/heic", true); err == nil {
 			t.Fatal("expected error")
 		}
 	}

@@ -373,7 +373,8 @@ func (c *catalog) api(token string, admin adminAPI) http.Handler {
 		}
 		ack := r.URL.Path == "/v1/thumbnails/ack" && r.Method == http.MethodPost
 		exif := r.URL.Path == "/v1/thumbnails/exif" && r.Method == http.MethodPost
-		if r.Method != http.MethodGet && !ack && !exif {
+		frame := r.URL.Path == "/v1/thumbnails/frame" && r.Method == http.MethodPost
+		if r.Method != http.MethodGet && !ack && !exif && !frame {
 			w.Header().Set("Allow", "GET")
 			http.Error(w, "read only", 405)
 			return
@@ -397,6 +398,14 @@ func (c *catalog) api(token string, admin adminAPI) http.Handler {
 		switch r.URL.Path {
 		case "/v1/thumbnails":
 			out, err = c.thumbs(ctx, r)
+		case "/v1/thumbnails/frame":
+			if !frame {
+				w.Header().Set("Allow", "POST")
+				w.WriteHeader(405)
+				return
+			}
+			c.frameAPI(w, r.WithContext(ctx))
+			return
 		case "/v1/thumbnails/exif":
 			if !exif {
 				w.Header().Set("Allow", "POST")

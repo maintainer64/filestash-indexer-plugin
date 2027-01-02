@@ -28,7 +28,7 @@ const smartForm = `
         <form autocomplete="off" data-smart>
             <fieldset disabled>
                 <legend>${tr("Local analysis", "Локальный анализ")}</legend>
-                <small>${tr("Models use only cached thumbnails. EXIF collection requires the Windows preview integration.", "Модели обрабатывают только готовые миниатюры. Для сбора EXIF нужна интеграция миниатюр Windows.")}</small>
+                <small>${tr("Models use cached thumbnails by default. The Windows preview worker collects EXIF while generating new previews.", "По умолчанию модели используют миниатюры из кэша. Filestash для Windows получает EXIF при создании миниатюр.")}</small>
                 <small>${tr("People and coordinates are visible to users with access to the photos.", "Люди и координаты видны пользователям с доступом к фотографиям.")}</small>
                 <small>${tr("Download models separately. The first one also installs ONNX Runtime.", "Модели скачиваются отдельно. Вместе с первой устанавливается ONNX Runtime.")}</small>
                 <small>${tr("Enter a description in the search bar. Select a person in photo details to see other photos of them.", "Введите описание в общей строке поиска. Выбор человека в сведениях о снимке покажет фотографии с ним.")}</small>
@@ -50,8 +50,14 @@ const smartForm = `
                 </div>
                 <small>${tr("One CPU thread", "Один поток CPU")}</small>
                 ${checkbox("pause_busy", tr("Pause when busy", "Пауза при нагрузке"))}
-                ${checkbox("manual_only", tr("Queue thumbnails manually only", "Добавлять миниатюры в очередь только вручную"))}
-                ${checkbox("paused", tr("Pause thumbnail analysis", "Приостановить анализ миниатюр"))}
+                ${checkbox("manual_only", tr("Queue photos manually only", "Добавлять фото в очередь только вручную"))}
+                ${checkbox("paused", tr("Pause photo analysis and archive reads", "Приостановить анализ и чтение архива"))}
+                <div class="operation" data-frame-option hidden>
+                    <div>
+                        ${checkbox("high_resolution", tr("Use larger frames for people and search by description", "Использовать крупные кадры для лиц и поиска по описанию"))}
+                        <small>${tr("Filestash for Windows uses the same read for a new preview and a frame up to 1600 px. Manual mode skips automatic analysis. Existing photos require a separate request.", "При создании миниатюры Filestash для Windows из того же снимка готовит кадр до 1600 пикселей. В ручном режиме автоматический анализ выключен. Чтение архива запускается отдельно.")}</small>
+                    </div>
+                </div>
                 <button class="emphasis" type="submit">${tr("Save", "Сохранить")}</button>
             </fieldset>
         </form>
@@ -59,11 +65,20 @@ const smartForm = `
             <legend>${tr("Queue", "Очередь")}</legend>
             <small data-smart-error></small>
             <small data-awaiting></small>
-            <small>${tr("Uses saved settings. Skips missing previews and previously analyzed items.", "Используются сохранённые настройки. Индексатор пропустит отсутствующие и уже обработанные миниатюры.")}</small>
+            <small>${tr("These actions use saved settings and cached thumbnails only. They skip completed work.", "Эти действия используют сохранённые настройки и только готовые миниатюры из кэша. Обработанные фото пропускаются.")}</small>
             <button class="light" data-job="sample">${tr("Sample up to 500 photos", "Проба на 500 фото")}</button>
             <button class="light" data-job="backfill">${tr("Analyze cached thumbnails", "Обработать кэш")}</button>
             <button class="light" data-job="retry">${tr("Retry missing and failed items", "Повторить пропуски и ошибки")}</button>
             <button class="light" data-job="refresh">${tr("Refresh status", "Обновить состояние")}</button>
+        </fieldset>
+        <fieldset data-originals hidden disabled>
+            <legend>${tr("Archive originals", "Оригиналы из архива")}</legend>
+            <small>${tr("These actions read unprocessed photos from disk even in manual mode. Frames go into the analysis queue above. If a frame is unavailable, the indexer tries the cached thumbnail.", "Эти действия читают необработанные фотографии с диска даже в ручном режиме. Полученные кадры попадают в очередь анализа выше. Если кадр недоступен, индексатор попробует взять миниатюру из кэша.")}</small>
+            <small data-originals-counts aria-live="polite"></small>
+            <small data-originals-hint></small>
+            <button class="light" data-job="sample_originals">${tr("Sample up to 500 originals", "Проба до 500 оригиналов")}</button>
+            <button class="light" data-job="backfill_originals">${tr("Read remaining originals", "Прочитать оставшиеся оригиналы")}</button>
+            <button class="light" data-job="cancel_originals">${tr("Cancel pending reads", "Отменить ожидающие чтения")}</button>
         </fieldset>
         <fieldset>
             <legend>${tr("People and places", "Люди и места")}</legend>
@@ -248,7 +263,27 @@ export default AdminHOC(async function(render) {
     function readSmart() {
         const f = analysis.elements;
         return { ...Object.fromEntries(boolKeys.map(key => [key, f[key].checked])),
+            ...(!f.high_resolution.disabled && {high_resolution:f.high_resolution.checked}),
             interval_ms:f.interval_ms.valueAsNumber, idle_minutes:f.idle_minutes.valueAsNumber };
+    }
+    function showOriginals({ config, ready, cache, inference, originals }) {
+        const box = get("[data-originals]");
+        box.disabled = box.hidden = !originals || (!config.high_resolution && !originals.waiting && !originals.total);
+        if (box.hidden) return;
+        const enabled = ["faces","description"].filter(key => config[key]);
+        const available = inference && cache && config.high_resolution && enabled.length && enabled.every(key => ready[key]);
+        get("[data-originals-counts]").textContent = [
+            tr("Total ", "Всего ") + originals.total,
+            tr("Awaiting frames ", "Ожидают кадра ") + originals.waiting,
+            tr("Received ", "Получено кадров ") + originals.received,
+            tr("Fallback to cache ", "Переход к кэшу ") + originals.fallback,
+        ].join(" · ");
+        get("[data-originals-hint]").textContent = config.paused ? tr("Resume analysis to read originals.", "Для чтения оригиналов возобновите анализ.") :
+            !available ? tr("Enable larger frames and install the selected people or description models. Save settings first.", "Включите крупные кадры и установите выбранные модели лиц или поиска по описанию. Сохраните настройки.") : "";
+        for (const button of box.querySelectorAll("[data-job]")) {
+            button.disabled = button.dataset.job === "cancel_originals" ?
+                !originals.waiting : Boolean(!available || config.paused || originals.waiting);
+        }
     }
     function hidePlaces() {
         get("#indexed-places").hidden = true;
@@ -263,7 +298,10 @@ export default AdminHOC(async function(render) {
             throw new Error(tr("Check the indexer version.", "Проверьте версию индексатора."));
         }
         const f = analysis.elements;
+        f.high_resolution.disabled = typeof config.high_resolution !== "boolean";
+        get("[data-frame-option]").hidden = f.high_resolution.disabled || !data.inference;
         if (fill) {
+            f.high_resolution.checked = config.high_resolution === true;
             for (const key of boolKeys) f[key].checked = config[key];
             for (const key of ["interval_ms","idle_minutes"]) f[key].value = config[key];
             savedConfig = JSON.stringify(readSmart());
@@ -284,6 +322,7 @@ export default AdminHOC(async function(render) {
         get("[data-inference-warning]").hidden = data.inference !== false;
         get("[data-smart-error]").textContent = data.error || "";
         get('[data-job="retry"]').disabled = !(data.failed || data.missing);
+        showOriginals(data);
         for (const button of analysis.querySelectorAll("[data-install]")) {
             const key = button.dataset.install;
             button.textContent = installing === key ? tr("Downloading…", "Загрузка…") :
@@ -313,7 +352,7 @@ export default AdminHOC(async function(render) {
             smartNotice("");
         } catch (err) {
             // A previous indexer version must not block library maintenance.
-            get("[data-smart] fieldset").disabled = get("[data-tasks]").disabled = true;
+            get("[data-smart] fieldset").disabled = get("[data-tasks]").disabled = get("[data-originals]").disabled = true;
             get("[data-queue]").textContent = tr("Unavailable", "Недоступно");
             hidePlaces();
             get("[data-load-places]").hidden = true;
@@ -339,7 +378,13 @@ export default AdminHOC(async function(render) {
         for (const button of page.querySelectorAll("[data-job]")) button.onclick = () => smartRun(async () => {
             const action = button.dataset.job;
             if (action === "refresh") return showSmart(await api("smart"));
+            if (action === "cancel_originals") {
+                showSmart(await api("smart", {action}));
+                return tr("Pending reads cancelled. Received frames will still be processed.", "Ожидающие чтения отменены. Обработка полученных кадров продолжится.");
+            }
             if (JSON.stringify(readSmart()) !== savedConfig) throw new Error(tr("Save settings first.", "Сначала сохраните настройки."));
+            if (action === "sample_originals" && !confirm(tr("Read up to 500 random unprocessed photos from the original files on disk? This can wake the drive.", "Прочитать с диска до 500 случайных необработанных фотографий? Это может разбудить HDD."))) return;
+            if (action === "backfill_originals" && !confirm(tr("Read all remaining unprocessed originals from disk? This can keep the drive busy for a long time.", "Прочитать с диска все оставшиеся необработанные оригиналы? Это может надолго загрузить HDD."))) return;
             if (action === "backfill" && !confirm(tr("Queue all unprocessed cached thumbnails?", "Поставить в очередь все необработанные миниатюры из кэша?"))) return;
             showSmart(await api("smart", {action}));
             return tr("Request accepted.", "Задание принято.");

@@ -37,7 +37,10 @@ func (c *catalog) initPeople() error {
     CREATE TRIGGER IF NOT EXISTS smart_last_face AFTER DELETE ON smart_faces
     WHEN NOT EXISTS(SELECT 1 FROM smart_faces WHERE person=OLD.person)
     BEGIN DELETE FROM smart_people WHERE id=OLD.person; END;`)
-	return err
+	if err != nil {
+		return err
+	}
+	return c.initFaceProfiles()
 }
 
 // Conservative starting values for unit AuraFace vectors. Ambiguous matches
@@ -52,6 +55,8 @@ const (
 type faceMatch struct {
 	id            int64
 	first, second float64
+	indirect      bool
+	profile       faceReferences
 }
 
 func (m *faceMatch) observe(id int64, value float64) {
@@ -64,81 +69,6 @@ func (m *faceMatch) observe(id int64, value float64) {
 
 func (m faceMatch) accepted(limit float64) bool {
 	return m.id > 0 && m.first >= limit && m.first-m.second >= faceMargin
-}
-
-// The earliest surviving face anchors each group. Only examples that match
-// that anchor directly may vote, so a chain of later matches cannot drift.
-// Treat near-identical captures as a single reference.
-type faceReferences [][]float32
-
-func (refs faceReferences) add(v []float32) faceReferences {
-	for i, ref := range refs {
-		s := dotVector(ref, v)
-		if (i == 0 && s < faceScore) || s >= sameCaptureScore {
-			return refs
-		}
-	}
-	return append(refs, v)
-}
-
-// Give each group exactly one score. If the original view is weak, two
-// independent views must both clear the unchanged threshold and margin.
-func (refs faceReferences) score(v []float32) float64 {
-	direct := dotVector(refs[0], v)
-	var best, second float64
-	for _, ref := range refs[1:] {
-		s := dotVector(ref, v)
-		if s > best {
-			best, second = s, best
-		} else if s > second {
-			second = s
-		}
-	}
-	if direct >= faceScore {
-		direct = max(direct, (direct+best)/2)
-	}
-	return max(direct, second)
-}
-
-// Inspect at most four indexed rows per group. Keep ignored people in the
-// competition so newly matched photos of them also remain hidden.
-func matchFaceGroups(ctx context.Context, tx *sql.Tx, key string, faces [][]float32, matches []faceMatch) error {
-	rows, err := tx.QueryContext(ctx, `
-        SELECT p.id,f.vector FROM smart_people p CROSS JOIN smart_faces f
-        WHERE f.rowid IN (SELECT rowid FROM smart_faces INDEXED BY smart_face_model
-            WHERE person=p.id AND thumb<>? AND length(vector)=? ORDER BY rowid LIMIT 4)
-        ORDER BY p.id,f.rowid`, key, faceDimensions*4)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	var group int64
-	var refs faceReferences
-	score := func() {
-		if len(refs) == 0 {
-			return
-		}
-		for i, v := range faces {
-			matches[i].observe(group, refs.score(v))
-		}
-	}
-	for rows.Next() {
-		var id int64
-		var raw []byte
-		if err = rows.Scan(&id, &raw); err != nil {
-			return err
-		}
-		if id != group {
-			score()
-			refs = refs[:0]
-			group = id
-		}
-		if len(raw) == faceDimensions*4 {
-			refs = refs.add(unpackVector(raw))
-		}
-	}
-	score()
-	return rows.Err()
 }
 
 func storeFaces(ctx context.Context, tx *sql.Tx, key string, faces [][]float32) error {
@@ -223,7 +153,12 @@ func storeFaces(ctx context.Context, tx *sql.Tx, key string, faces [][]float32) 
 	}
 	for i, v := range faces {
 		id := matches[i].id
+		role := supportingView
+		if matches[i].indirect {
+			role = indirectView
+		}
 		if winner, ok := winners[id]; !ok || winner != i {
+			role = seedView
 			if err = tx.QueryRowContext(ctx, "INSERT INTO smart_people DEFAULT VALUES RETURNING id").Scan(&id); err != nil {
 				return err
 			}
@@ -239,6 +174,9 @@ func storeFaces(ctx context.Context, tx *sql.Tx, key string, faces [][]float32) 
 			} else if n > 0 {
 				continue
 			}
+		}
+		if err = matches[i].profile.register(ctx, tx, id, faceView{key: key, v: v, role: role}); err != nil {
+			return err
 		}
 		if _, err = tx.ExecContext(ctx, "INSERT INTO smart_faces(thumb,n,person,vector) VALUES(?,?,?,?)", key, i, id, packVector(v)); err != nil {
 			return err
@@ -281,15 +219,16 @@ func storeFaceBoxes(ctx context.Context, tx *sql.Tx, key string, boxes [][4]floa
 }
 
 type personChange struct {
-	Action string  `json:"action"`
-	ID     int64   `json:"id"`
-	Name   *string `json:"name,omitempty"`
-	Target int64   `json:"target,omitempty"`
-	Path   string  `json:"path,omitempty"`
+	Action  string  `json:"action"`
+	ID      int64   `json:"id"`
+	Name    *string `json:"name,omitempty"`
+	Target  int64   `json:"target,omitempty"`
+	Sources []int64 `json:"sources,omitempty"`
+	Path    string  `json:"path,omitempty"`
 }
 
 func (c *catalog) editPerson(ctx context.Context, change personChange) error {
-	if change.ID <= 0 || change.ID > 1<<53-1 || (change.Name != nil && change.Action != "rename") ||
+	if (change.Sources != nil && change.Action != "merge_many") || change.ID <= 0 || change.ID > 1<<53-1 || (change.Name != nil && change.Action != "rename") ||
 		(change.Target != 0 && change.Action != "merge") || (change.Path != "" && change.Action != "split" && change.Action != "cover") {
 		return badQuery
 	}
@@ -314,43 +253,69 @@ func (c *catalog) editPerson(ctx context.Context, change personChange) error {
 		_, err = tx.ExecContext(ctx, "UPDATE smart_people SET ignored=1,name='' WHERE id=?", change.ID)
 	case "cover":
 		err = setPersonCover(ctx, tx, change.ID, change.Path)
-	case "merge":
-		if change.Target <= 0 || change.Target > 1<<53-1 || change.Target == change.ID {
+	case "merge", "merge_many":
+		target, sources := change.ID, change.Sources
+		if change.Action == "merge" {
+			target, sources = change.Target, []int64{change.ID}
+		}
+		if len(sources) < 1 || len(sources) > 50 || target <= 0 || target > 1<<53-1 {
 			return badQuery
 		}
-		if err = requireVisible(change.Target); err != nil {
+		if err = requireVisible(target); err != nil {
 			return err
 		}
-		var overlap bool
-		// A manual merge must not make new detections inherit an old name.
-		if err = tx.QueryRowContext(ctx, `SELECT count(DISTINCT length(vector))>1 FROM smart_faces
-             WHERE person IN (?,?)`, change.ID, change.Target).Scan(&overlap); err != nil {
+		seen := map[int64]bool{target: true}
+		for _, source := range sources {
+			if source <= 0 || source > 1<<53-1 || seen[source] {
+				return badQuery
+			}
+			seen[source] = true
+		}
+		if err = refreshFaceProfiles(ctx, tx); err != nil {
 			return err
 		}
-		if overlap {
-			return sql.ErrNoRows
+		// Each check includes all earlier sources inside this transaction.
+		// Abort the entire selection if any pair shared a capture.
+		for _, source := range sources {
+			if err = requireVisible(source); err != nil {
+				return err
+			}
+			var overlap bool
+			// A manual merge must not make new detections inherit an old name.
+			if err = tx.QueryRowContext(ctx, `SELECT count(DISTINCT length(vector))>1 FROM smart_faces
+             WHERE person IN (?,?)`, source, target).Scan(&overlap); err != nil {
+				return err
+			}
+			if overlap {
+				return sql.ErrNoRows
+			}
+			if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM smart_faces a JOIN smart_faces b
+          ON a.thumb=b.thumb WHERE a.person=? AND b.person=?)`, source, target).Scan(&overlap); err != nil {
+				return err
+			}
+			if overlap {
+				return sql.ErrNoRows
+			}
+			// The target's explicit choices win. Transfer the source's name and
+			// portrait independently when either is missing on the target.
+			if _, err = tx.ExecContext(ctx, `UPDATE smart_people SET name=(SELECT name FROM smart_people WHERE id=?)
+            WHERE id=? AND name=''`, source, target); err != nil {
+				return err
+			}
+			if _, err = tx.ExecContext(ctx, `INSERT INTO smart_covers(person,thumb)
+            SELECT ?,thumb FROM smart_covers WHERE person=? ON CONFLICT(person) DO NOTHING`, target, source); err != nil {
+				return err
+			}
+			if _, err = tx.ExecContext(ctx, "UPDATE smart_faces SET person=? WHERE person=?", target, source); err != nil {
+				return err
+			}
+			_, err = tx.ExecContext(ctx, "DELETE FROM smart_people WHERE id=?", source)
+
+			if err != nil {
+				return err
+			}
 		}
-		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM smart_faces a JOIN smart_faces b
-          ON a.thumb=b.thumb WHERE a.person=? AND b.person=?)`, change.ID, change.Target).Scan(&overlap); err != nil {
-			return err
-		}
-		if overlap {
-			return sql.ErrNoRows
-		}
-		// The target's explicit choices win. Transfer the source's name and
-		// portrait independently when either is missing on the target.
-		if _, err = tx.ExecContext(ctx, `UPDATE smart_people SET name=(SELECT name FROM smart_people WHERE id=?)
-            WHERE id=? AND name=''`, change.ID, change.Target); err != nil {
-			return err
-		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO smart_covers(person,thumb)
-            SELECT ?,thumb FROM smart_covers WHERE person=? ON CONFLICT(person) DO NOTHING`, change.Target, change.ID); err != nil {
-			return err
-		}
-		if _, err = tx.ExecContext(ctx, "UPDATE smart_faces SET person=? WHERE person=?", change.Target, change.ID); err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, "DELETE FROM smart_people WHERE id=?", change.ID)
+		err = refreshFaceProfiles(ctx, tx)
 	case "split":
 		if len(change.Path) > 4096 || !validRelative(change.Path) {
 			return badQuery
@@ -371,6 +336,9 @@ func (c *catalog) editPerson(ctx context.Context, change personChange) error {
 			return err
 		}
 		_, err = tx.ExecContext(ctx, "UPDATE smart_covers SET person=? WHERE person=? AND thumb=?", id, change.ID, key)
+		if err == nil {
+			err = refreshFaceProfiles(ctx, tx)
+		}
 	default:
 		return badQuery
 	}

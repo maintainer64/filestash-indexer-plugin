@@ -40,7 +40,7 @@ func TestSearchImageTensor(t *testing.T) {
 			t.Errorf("%dx%d: unexpected tensor %s", tt.w, tt.h, got)
 		}
 	}
-	for _, bad := range []*smartImage{nil, {}, {w: 1, h: 2}, searchImagePattern(401, 1)} {
+	for _, bad := range []*smartImage{nil, {}, {w: 1, h: 2}, searchImagePattern(frameEdge+1, 1)} {
 		if _, err := searchImageTensor(bad); err == nil {
 			t.Fatal("accepted invalid thumbnail")
 		}

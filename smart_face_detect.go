@@ -48,7 +48,7 @@ func alignSmartFace(points []float64) (smartWarp, bool) {
 	}
 	a, b = a*den/norm, b*den/norm
 	scale := math.Hypot(a, b)
-	if !(scale >= .32 && scale < 6) {
+	if !(scale >= .32) {
 		return smartWarp{}, false
 	}
 	w := smartWarp{a, b, x - a*u + b*v, y - b*u - a*v}
@@ -59,8 +59,20 @@ func alignSmartFace(points []float64) (smartWarp, bool) {
 	return w, residual <= scale*32
 }
 
+// The detector returns coordinates in source pixels after undoing its
+// letterbox. Keep the minimum detail requirements in pixels, but let a
+// close-up occupy the same fraction of a larger frame as of a 400px preview.
+func (p *smartImage) fitFace(w, h float64, points []float64) (smartWarp, bool) {
+	factor := max(1, float64(max(p.w, p.h))/400)
+	if !(min(w, h) >= 36 && max(w, h) <= 600*factor) {
+		return smartWarp{}, false
+	}
+	align, ok := alignSmartFace(points)
+	return align, ok && math.Hypot(align.a, align.b) < 6*factor
+}
+
 // YuNet coordinates have already been mapped back through the letterbox.
-// Clip partially visible faces to the displayed, auto-oriented thumbnail.
+// Normalized coordinates also fit the thumbnail of the same oriented frame.
 func (f faceCandidate) bounds(p *smartImage) ([4]float64, bool) {
 	w, h := float64(p.w), float64(p.h)
 	left, top := max(0, f.x/w), max(0, f.y/h)
@@ -120,15 +132,12 @@ func (e *smartEngine) faces(p *smartImage) ([][]float32, [][4]float64, error) {
 			step := float64(stride) * warp.a
 			x, y := float64(i%dim)*step+warp.x, float64(i/dim)*step+warp.y
 			w, h := math.Exp(float64(box[4*i+2]))*step, math.Exp(float64(box[4*i+3]))*step
-			if !(min(w, h) >= 36 && max(w, h) <= 600) {
-				continue
-			}
 			var points [10]float64
 			for j := 0; j < 10; j += 2 {
 				points[j] = x + float64(kps[10*i+j])*step
 				points[j+1] = y + float64(kps[10*i+j+1])*step
 			}
-			align, ok := alignSmartFace(points[:])
+			align, ok := p.fitFace(w, h, points[:])
 			if !ok {
 				continue
 			}

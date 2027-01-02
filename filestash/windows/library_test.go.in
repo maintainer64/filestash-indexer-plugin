@@ -313,6 +313,9 @@ func TestThumbnailWorker(t *testing.T) {
 		case r.Method == "GET" && r.URL.Path == "/v1/thumbnails" && r.URL.Query().Get("after") == "7":
 			body = `[{"id":9,"key":"key"}]`
 		case r.Method == "GET" && r.URL.Path == "/v1/thumbnails" && r.URL.Query().Get("wait") == "1":
+			if r.URL.Query().Get("frames") != "1" {
+				t.Fatal("missing frame capability")
+			}
 			if deadline, ok := r.Context().Deadline(); !ok || time.Until(deadline) <= time.Minute {
 				t.Fatal("long poll would time out before the indexer replies")
 			}
@@ -320,7 +323,16 @@ func TestThumbnailWorker(t *testing.T) {
 				body = `{"tasks":null,"total":7,"cache_gib":18}`
 				break
 			}
-			body = `{"tasks":[{"id":8,"key":"thumb","path":"a.heic","bytes":25,"modified_ms":45}],"total":7}`
+			body = `{"analysis":true,"frames":true,"tasks":[{"id":8,"key":"thumb","path":"a.heic","bytes":25,"modified_ms":45},{"id":12,"key":"another","path":"b.jpg","frame_only":true}],"total":7}`
+		case r.Method == "POST" && r.URL.Path == "/v1/thumbnails/frame":
+			data, _ := io.ReadAll(r.Body)
+			if string(data) != "jpeg" || r.Header.Get("Content-Type") != "image/jpeg" {
+				t.Fatal("frame")
+			}
+			if r.URL.RawQuery != "key=thumb" && r.URL.RawQuery != "job=12&key=another" {
+				t.Fatal("frame ownership")
+			}
+			return &http.Response{StatusCode: 204, Body: http.NoBody}, nil
 		case r.Method == "POST" && r.URL.Path == "/v1/thumbnails/ack":
 			data, _ := io.ReadAll(r.Body)
 			if string(data) != `[{"id":8,"state":"ready"}]` || r.Header.Get("Content-Type") != "application/json" {
@@ -341,14 +353,23 @@ func TestThumbnailWorker(t *testing.T) {
 	// acknowledge anything. Limited mode still requests pending removals.
 	libraryTokenFile += ".absent"
 	b, e := worker.Work(ctx, true, true)
-	if e != nil || len(b.Tasks) != 0 || b.Total != 7 || b.CacheGiB != 18 || worker.Finish(ctx, nil) != nil || calls != 2 {
+	if e != nil || b.Frames || len(b.Tasks) != 0 || b.Total != 7 || b.CacheGiB != 18 || worker.Finish(ctx, nil) != nil || calls != 2 {
 		t.Fatal("idle request", calls, b, e)
 	}
 	b, e = worker.Work(ctx, false, true)
-	if e != nil || len(b.Tasks) != 1 || b.Tasks[0].Size != 25 || b.Total != 7 {
+	if e != nil || !b.Frames || len(b.Tasks) != 2 || b.Tasks[0].Size != 25 || b.Total != 7 || !b.Tasks[1].FrameOnly {
 		t.Fatal(b, e)
 	}
-	if e = worker.Finish(ctx, []ThumbnailAck{{ID: 8, State: "ready"}}); e != nil || calls != 4 {
+	if worker.SubmitFrame(ctx, "thumb", 0, nil) == nil || worker.SubmitFrame(ctx, "thumb", 0, make([]byte, 2<<20+1)) == nil {
+		t.Fatal("invalid frame sent")
+	}
+	if e = worker.SubmitFrame(ctx, "thumb", 0, []byte("jpeg")); e != nil {
+		t.Fatal(e)
+	}
+	if e = worker.SubmitFrame(ctx, b.Tasks[1].Key, b.Tasks[1].ID, []byte("jpeg")); e != nil {
+		t.Fatal(e)
+	}
+	if e = worker.Finish(ctx, []ThumbnailAck{{ID: 8, State: "ready"}}); e != nil || calls != 6 {
 		t.Fatal(calls, e)
 	}
 }

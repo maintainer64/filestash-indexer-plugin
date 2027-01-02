@@ -34,8 +34,8 @@ try {
     const errors = [], posts = [], thumbs = [], requests = [];
     page.on("pageerror", e => errors.push(e.message));
     const box = [.1, .1, .2, .3];
-    let people = Array.from({length:50}, (_, i) => ({
-        id:i+1, count:2, name:["Аня", "Лена"][i] || "", cover:"test/a #" + i + ".jpg", box,
+    let people = Array.from({length:53}, (_, i) => ({
+        id:i+1, count:2, name:({0:"Аня",1:"Лена",2:"Оля",38:"Женя"})[i] || "", cover:"test/a #" + i + ".jpg", box,
     }));
     let disabled = false, gets = 0, reject = false, readOnly = false;
     await page.route("**/*", route => {
@@ -73,6 +73,7 @@ try {
             if (body.action === "rename") source.name = body.name;
             if (body.action === "cover") source.cover = body.path;
             if (body.action === "merge") people = people.filter(group => group.id !== body.id);
+            if (body.action === "merge_many") people = people.filter(group => !body.sources.includes(group.id));
             return route.fulfill({json:{people}});
         }
         errors.push("unexpected request " + url.pathname);
@@ -141,6 +142,47 @@ try {
     ]);
     assert.ok(page.url().includes("person=2"));
     assert.equal(gets, 1);
+    await click(shelf, "Добавить группы…");
+    const options = modal.locator(".people-grid button");
+    const chosen = modal.locator('[aria-pressed="true"]');
+    assert.ok(await button(modal, "Проверить").isDisabled());
+    assert.equal(await chosen.count(), 0);
+    assert.equal(await modal.locator(".people-grid").getByText("Лена").count(), 0);
+    await options.evaluateAll(items => items.forEach(item => item.click()));
+    await click(modal, "Дальше");
+    await options.evaluateAll(items => items.forEach(item => item.click()));
+    assert.match(await modal.getByRole("status").textContent(), /50 из 50/);
+    assert.ok(await options.last().isDisabled());
+    await chosen.first().click();
+    assert.ok(await options.last().isEnabled());
+    await click(modal, "Отмена");
+    await click(shelf, "Добавить группы…");
+    assert.equal(await chosen.count(), 0);
+    await modal.getByText("Оля").click();
+    await click(modal, "Дальше");
+    await modal.getByText("Женя").click();
+    await modal.getByRole("searchbox").fill("ОЛЯ");
+    assert.equal(await chosen.count(), 1);
+    await click(modal, "Проверить");
+    assert.deepEqual(await modal.locator("bdi").allTextContents(), ["Лена", "Оля", "Женя"]);
+    await modal.locator(".people-destination canvas").waitFor();
+    await modal.getByText("Автоматической отмены нет.", {exact:false}).waitFor();
+    assert.ok(await modal.evaluate(node => node.scrollWidth <= node.clientWidth));
+    await click(modal, "Изменить выбор");
+    assert.equal(await chosen.count(), 1);
+    await click(modal, "Проверить");
+    assert.equal(posts.length, 5);
+    reject = true;
+    await click(modal, "Объединить");
+    await modal.getByRole("alert").waitFor();
+    assert.match(await modal.getByRole("alert").textContent(), /Ни одна группа не объединена/);
+    reject = false;
+    await click(modal, "Объединить");
+    await modal.waitFor({state:"hidden"});
+    assert.equal(posts.length, 6);
+    assert.deepEqual(posts.at(-1), {action:"merge_many",id:2,sources:[3,39]});
+    await shelf.getByText("Лена").waitFor();
+    assert.ok(page.url().includes("person=2"));
     assert.equal(await page.locator(".library").evaluate(node => node.scrollWidth <= node.clientWidth), true);
     await page.click('[data-kind="video"]');
     await page.waitForSelector(".library-duration");
@@ -156,7 +198,7 @@ try {
     await page.click("[data-refresh]");
     await page.locator('[data-kind="people"]').waitFor({state:"hidden"});
     assert.deepEqual(errors, []);
-    console.log("People gallery, search, rename, cover, merge and duration checks passed.");
+    console.log("People gallery, search, rename, cover, pair and bulk merge and duration checks passed.");
 } finally {
     await browser.close();
 }

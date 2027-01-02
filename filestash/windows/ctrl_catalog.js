@@ -25,7 +25,7 @@ const smartForm = `
         <form autocomplete="off" data-smart>
             <fieldset disabled>
                 <legend>Локальный анализ</legend>
-                <small>Модели обрабатывают только готовые миниатюры. EXIF читается при создании новых копий.</small>
+                <small>По умолчанию модели используют миниатюры из кэша. Filestash для Windows получает EXIF при создании миниатюр.</small>
                 <small>Люди и координаты видны пользователям с доступом к фотографиям.</small>
                 <small>Модели скачиваются отдельно. Вместе с первой устанавливается ONNX Runtime.</small>
                 <small>Введите описание в общей строке поиска. Выбор человека в сведениях о снимке покажет фотографии с ним.</small>
@@ -47,8 +47,14 @@ const smartForm = `
                 </div>
                 <small>Один поток CPU</small>
                 ${checkbox("pause_busy", "Пауза при нагрузке")}
-                ${checkbox("manual_only", "Добавлять миниатюры в очередь только вручную")}
-                ${checkbox("paused", "Приостановить анализ миниатюр")}
+                ${checkbox("manual_only", "Добавлять фото в очередь только вручную")}
+                ${checkbox("paused", "Приостановить анализ и чтение архива")}
+                <div class="operation" data-frame-option hidden>
+                    <div>
+                        ${checkbox("high_resolution", "Использовать крупные кадры для лиц и поиска по описанию")}
+                        <small>При создании миниатюры Filestash для Windows из того же снимка готовит кадр до 1600 пикселей. В ручном режиме автоматический анализ выключен. Чтение архива запускается отдельно.</small>
+                    </div>
+                </div>
                 <button class="emphasis" type="submit">Сохранить</button>
             </fieldset>
         </form>
@@ -56,11 +62,20 @@ const smartForm = `
             <legend>Очередь</legend>
             <small data-smart-error></small>
             <small data-awaiting></small>
-            <small>Используются сохранённые настройки. Индексатор пропустит отсутствующие и уже обработанные миниатюры.</small>
+            <small>Эти действия используют сохранённые настройки и только готовые миниатюры из кэша. Обработанные фото пропускаются.</small>
             <button class="light" data-job="sample">Проба на 500 фото</button>
             <button class="light" data-job="backfill">Обработать кэш</button>
             <button class="light" data-job="retry">Повторить пропуски и ошибки</button>
             <button class="light" data-job="refresh">Обновить состояние</button>
+        </fieldset>
+        <fieldset data-originals hidden disabled>
+            <legend>Оригиналы из архива</legend>
+            <small>Эти действия читают необработанные фотографии с диска даже в ручном режиме. Полученные кадры попадают в очередь анализа выше. Если кадр недоступен, индексатор попробует взять миниатюру из кэша.</small>
+            <small data-originals-counts aria-live="polite"></small>
+            <small data-originals-hint></small>
+            <button class="light" data-job="sample_originals">Проба до 500 оригиналов</button>
+            <button class="light" data-job="backfill_originals">Прочитать оставшиеся оригиналы</button>
+            <button class="light" data-job="cancel_originals">Отменить ожидающие чтения</button>
         </fieldset>
         <fieldset>
             <legend>Люди и места</legend>
@@ -298,7 +313,27 @@ export default AdminHOC(async function(render) {
     function readSmart() {
         const f = analysis.elements;
         return { ...Object.fromEntries(boolKeys.map(key => [key, f[key].checked])),
+            ...(!f.high_resolution.disabled && {high_resolution:f.high_resolution.checked}),
             interval_ms:f.interval_ms.valueAsNumber, idle_minutes:f.idle_minutes.valueAsNumber };
+    }
+    function showOriginals({ config, ready, cache, inference, originals }) {
+        const box = get("[data-originals]");
+        box.disabled = box.hidden = !originals || (!config.high_resolution && !originals.waiting && !originals.total);
+        if (box.hidden) return;
+        const enabled = ["faces","description"].filter(key => config[key]);
+        const available = inference && cache && config.high_resolution && enabled.length && enabled.every(key => ready[key]);
+        get("[data-originals-counts]").textContent = [
+            "Всего " + originals.total,
+            "Ожидают кадра " + originals.waiting,
+            "Получено кадров " + originals.received,
+            "Переход к кэшу " + originals.fallback,
+        ].join(" · ");
+        get("[data-originals-hint]").textContent = config.paused ? "Для чтения оригиналов возобновите анализ." :
+            !available ? "Включите крупные кадры и установите выбранные модели лиц или поиска по описанию. Сохраните настройки." : "";
+        for (const button of box.querySelectorAll("[data-job]")) {
+            button.disabled = button.dataset.job === "cancel_originals" ?
+                !originals.waiting : Boolean(!available || config.paused || originals.waiting);
+        }
     }
     function hidePlaces() {
         get("#indexed-places").hidden = true;
@@ -313,7 +348,10 @@ export default AdminHOC(async function(render) {
             throw new Error("Проверьте версию индексатора.");
         }
         const f = analysis.elements;
+        f.high_resolution.disabled = typeof config.high_resolution !== "boolean";
+        get("[data-frame-option]").hidden = f.high_resolution.disabled || !data.inference;
         if (fill) {
+            f.high_resolution.checked = config.high_resolution === true;
             for (const key of boolKeys) f[key].checked = config[key];
             for (const key of ["interval_ms","idle_minutes"]) f[key].value = config[key];
             savedConfig = JSON.stringify(readSmart());
@@ -334,6 +372,7 @@ export default AdminHOC(async function(render) {
         get("[data-inference-warning]").hidden = data.inference !== false;
         get("[data-smart-error]").textContent = data.error || "";
         get('[data-job="retry"]').disabled = !(data.failed || data.missing);
+        showOriginals(data);
         for (const button of analysis.querySelectorAll("[data-install]")) {
             const key = button.dataset.install;
             button.textContent = installing === key ? "Загрузка…" :
@@ -363,7 +402,7 @@ export default AdminHOC(async function(render) {
             smartNotice("");
         } catch (err) {
             // A previous indexer version must not block library maintenance.
-            get("[data-smart] fieldset").disabled = get("[data-tasks]").disabled = true;
+            get("[data-smart] fieldset").disabled = get("[data-tasks]").disabled = get("[data-originals]").disabled = true;
             get("[data-queue]").textContent = "Недоступно";
             hidePlaces();
             get("[data-load-places]").hidden = true;
@@ -389,7 +428,13 @@ export default AdminHOC(async function(render) {
         for (const button of page.querySelectorAll("[data-job]")) button.onclick = () => smartRun(async () => {
             const action = button.dataset.job;
             if (action === "refresh") return showSmart(await api("smart"));
+            if (action === "cancel_originals") {
+                showSmart(await api("smart", {action}));
+                return "Ожидающие чтения отменены. Обработка полученных кадров продолжится.";
+            }
             if (JSON.stringify(readSmart()) !== savedConfig) throw new Error("Сначала сохраните настройки.");
+            if (action === "sample_originals" && !confirm("Прочитать с диска до 500 случайных необработанных фотографий? Это может разбудить HDD.")) return;
+            if (action === "backfill_originals" && !confirm("Прочитать с диска все оставшиеся необработанные оригиналы? Это может надолго загрузить HDD.")) return;
             if (action === "backfill" && !confirm("Поставить в очередь все необработанные миниатюры из кэша?")) return;
             showSmart(await api("smart", {action}));
             return "Задание принято.";

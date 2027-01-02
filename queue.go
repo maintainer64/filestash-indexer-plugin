@@ -151,15 +151,17 @@ func (c *catalog) due(ctx context.Context, now int64) ([]dirtyPath, error) {
 // A thumbnail job contains a reference to one version only. The API cannot
 // request a new filesystem path, delete an original or serve thumbnail bytes.
 type thumbTask struct {
-	ID       int64  `json:"id"`
-	Key      string `json:"key"`
-	Path     string `json:"path,omitempty"`
-	Size     int64  `json:"bytes,omitempty"`
-	Modified int64  `json:"modified_ms,omitempty"`
-	Remove   bool   `json:"remove,omitempty"`
+	FrameOnly bool   `json:"frame_only,omitempty"`
+	ID        int64  `json:"id"`
+	Key       string `json:"key"`
+	Path      string `json:"path,omitempty"`
+	Size      int64  `json:"bytes,omitempty"`
+	Modified  int64  `json:"modified_ms,omitempty"`
+	Remove    bool   `json:"remove,omitempty"`
 }
 type thumbBatch struct {
 	Analysis bool        `json:"analysis,omitempty"`
+	Frames   bool        `json:"frames,omitempty"`
 	EXIF     bool        `json:"exif,omitempty"`
 	Places   bool        `json:"places,omitempty"`
 	CacheGiB int         `json:"cache_gib"`
@@ -228,7 +230,24 @@ func (c *catalog) thumbs(ctx context.Context, r *http.Request) (any, error) {
 		return keys, rows.Err()
 	}
 	removeOnly := q.Get("remove") == "1"
-	batch, err := c.tasks(ctx, removeOnly)
+	next := func() (thumbBatch, error) {
+		var frames bool
+		var capacity int
+		if q.Get("frames") == "1" {
+			frames, capacity = c.frameCapacity()
+		}
+		automatic := frames && !c.smartSettings().ManualOnly
+		b, err := c.tasks(ctx, removeOnly || (automatic && capacity == 0))
+		b.Frames = automatic
+		if automatic && capacity > 0 && len(b.Tasks) > capacity {
+			b.Tasks = b.Tasks[:capacity]
+		}
+		if err == nil && frames && !removeOnly && len(b.Tasks) == 0 {
+			b.Tasks, err = c.originalTasks(ctx, capacity)
+		}
+		return b, err
+	}
+	batch, err := next()
 	if err != nil {
 		return nil, err
 	}
@@ -239,7 +258,7 @@ func (c *catalog) thumbs(ctx context.Context, r *http.Request) (any, error) {
 		case <-c.notice:
 		case <-time.After(time.Minute):
 		}
-		batch, err = c.tasks(ctx, removeOnly)
+		batch, err = next()
 		if err != nil {
 			return nil, err
 		}
@@ -258,6 +277,13 @@ func (c *catalog) thumbs(ctx context.Context, r *http.Request) (any, error) {
 	batch.Places = sc.EXIF && sc.Places
 	return batch, err
 }
+
+const cachedSmartJobs = `INSERT INTO smart_jobs(thumb,module,version,state)
+ SELECT ?,module,version,'pending' FROM smart_modules WHERE active=1
+ AND NOT EXISTS(SELECT 1 FROM smart_config WHERE id=1 AND json_extract(data,'$.manual_only'))
+ AND EXISTS(SELECT 1 FROM files WHERE thumb<>'' AND thumb=? AND kind='photo')
+ ON CONFLICT(thumb,module) DO UPDATE SET state='pending',version=excluded.version
+ WHERE smart_jobs.state='missing' OR smart_jobs.version<>excluded.version`
 
 func (c *catalog) ack(ctx context.Context, r *http.Request) (any, error) {
 	if r.Header.Get("Content-Type") != "application/json" {
@@ -278,12 +304,7 @@ func (c *catalog) ack(ctx context.Context, r *http.Request) (any, error) {
 		// A foreground preview can repopulate a key after LRU eviction.
 		// It has no warmer receipt ID and cannot acknowledge a different job.
 		if v.State == "cached" && v.ID == 0 && previewKey.MatchString(v.Key) {
-			_, err = tx.ExecContext(ctx, `INSERT INTO smart_jobs(thumb,module,version,state)
- SELECT ?,module,version,'pending' FROM smart_modules WHERE active=1
- AND NOT EXISTS(SELECT 1 FROM smart_config WHERE id=1 AND json_extract(data,'$.manual_only'))
- AND EXISTS(SELECT 1 FROM files WHERE thumb<>'' AND thumb=? AND kind='photo')
- ON CONFLICT(thumb,module) DO UPDATE SET state='pending',version=excluded.version
- WHERE smart_jobs.state='missing' OR smart_jobs.version<>excluded.version`, v.Key, v.Key)
+			_, err = tx.ExecContext(ctx, cachedSmartJobs, v.Key, v.Key)
 			if err != nil {
 				return nil, err
 			}
@@ -293,6 +314,14 @@ func (c *catalog) ack(ctx context.Context, r *http.Request) (any, error) {
 			return nil, badQuery
 		}
 		switch v.State {
+		case "frame_sent":
+			// A successful frame POST has already consumed the job atomically.
+			continue
+		case "frame_failed":
+			err = receiveOriginal(ctx, tx, v.ID, "", "fallback")
+			if errors.Is(err, sql.ErrNoRows) {
+				err = nil
+			}
 		case "removed":
 			_, err = tx.ExecContext(ctx, "DELETE FROM previews WHERE id=? AND state='remove'", v.ID)
 		case "ready":

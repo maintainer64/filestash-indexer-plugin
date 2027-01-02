@@ -121,11 +121,11 @@ func TestThumbWarmAndReuse(t *testing.T) {
 		t.Fatal("supported JPEG missing")
 	}
 	w := warmer{store: c}
-	name, gen := w.ensure(root, item)
+	name, gen, _ := w.ensure(root, item)
 	if !gen || name == "" {
 		t.Fatal("missing background thumbnail")
 	}
-	if again, g := w.ensure(root, item); g || again != name {
+	if again, g, _ := w.ensure(root, item); g || again != name {
 		t.Fatal("duplicate work")
 	}
 	c.dir.Close()
@@ -284,7 +284,7 @@ func TestThumbMovie(t *testing.T) {
 		t.Fatal(err)
 	}
 	item, _ := candidate("clip.mp4", st.Size(), st.ModTime().UnixMilli())
-	name, gen := w.ensure(root, item)
+	name, gen, _ := w.ensure(root, item)
 	if !gen || !c.has(name) {
 		t.Fatal("no poster")
 	}
@@ -552,5 +552,171 @@ func TestForegroundCachedEvent(t *testing.T) {
 	}
 	if p := <-store.exif; p != (exifPhoto{Thumb: thumbName(2)}) {
 		t.Fatal("unexpected metadata")
+	}
+}
+
+type testFrameSender func(context.Context, string, int64, []byte) error
+
+func TestFrameOnlyOriginalSample(t *testing.T) {
+	previous := lastRequest.Swap(0)
+	t.Cleanup(func() { lastRequest.Store(previous) })
+	root := t.TempDir()
+	path := filepath.Join(root, "album.jpg")
+	fixtureJPEG(t, path, 66)
+	jobForFile := func(id int64) files.ThumbnailJob {
+		t.Helper()
+		f, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		st, err := f.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return files.ThumbnailJob{ID: id, Key: identity(f, "image/jpeg"), Path: "album.jpg", Size: st.Size(), Modified: st.ModTime().UnixMilli(), FrameOnly: true}
+	}
+	c := testStore(t, t.TempDir(), diskBudget)
+	c.exif = make(chan exifPhoto, 8)
+	// Manual mode advertises no automatic frames.
+	q := &fakeQueue{batch: files.ThumbnailBatch{Analysis: true}}
+	w := warmer{store: c, source: root, queue: q}
+	submissions := []int64{}
+	c.frameClient = testFrameSender(func(_ context.Context, key string, id int64, frame []byte) error {
+		if !c.has(key) || key != q.batch.Tasks[0].Key || id != q.batch.Tasks[0].ID {
+			t.Fatal("unbound sample")
+		}
+		submissions = append(submissions, id)
+		checkJPEGSize(t, frame, 640, 320)
+		if id == 102 {
+			return context.DeadlineExceeded
+		}
+		return nil
+	})
+	check := func(job files.ThumbnailJob, state string) {
+		t.Helper()
+		q.done = nil
+		q.batch.Tasks = []files.ThumbnailJob{job}
+		if err := w.run(); err != nil || !slices.Equal(q.done, []files.ThumbnailAck{{ID: job.ID, State: state}}) {
+			t.Fatal("unexpected frame receipt", q.done, err)
+		}
+	}
+	a := jobForFile(101)
+	preserved := []byte("previous thumbnail")
+	if !c.put(a.Key, preserved, false) {
+		t.Fatal("seed")
+	}
+	check(a, "frame_sent")
+	a.ID = 102
+	check(a, "frame_failed")
+	if !bytes.Equal(c.get(a.Key), preserved) || c.writes.Load() != 1 || c.warm.generated.Load() != 0 {
+		t.Fatal("existing preview was replaced")
+	}
+	a.Key = thumbName(77)
+	check(a, "frame_failed")
+	var small bytes.Buffer
+	if err := jpeg.Encode(&small, image.NewGray(image.Rect(0, 0, 320, 160)), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, small.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	b := jobForFile(103)
+	check(b, "frame_failed")
+	checkJPEGSize(t, c.get(b.Key), 320, 160)
+	fixtureJPEG(t, path, 30)
+	modified := time.Now().Add(-time.Minute)
+	if err := os.Chtimes(path, modified, modified); err != nil {
+		t.Fatal(err)
+	}
+	d := jobForFile(104)
+	check(d, "frame_sent")
+	checkJPEGSize(t, c.get(d.Key), 400, 200)
+	if !slices.Equal(submissions, []int64{101, 102, 104}) || len(c.exif) != 0 || c.warm.generated.Load() != 2 {
+		t.Fatal("unexpected submission, receipt or cache write", submissions)
+	}
+}
+
+func (send testFrameSender) SubmitFrame(ctx context.Context, key string, job int64, frame []byte) error {
+	return send(ctx, key, job, frame)
+}
+
+func TestThumbFrameHandoff(t *testing.T) {
+	for _, warm := range []bool{false, true} {
+		t.Run(fmt.Sprintf("warm=%t", warm), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "photo.jpg")
+			fixtureJPEG(t, path, 86)
+			c := testStore(t, t.TempDir(), diskBudget)
+			useStore(t, c)
+			c.exif = make(chan exifPhoto, 2)
+			c.setExif(files.ThumbnailBatch{Analysis: true, Frames: true})
+			var sent string
+			c.frameClient = testFrameSender(func(ctx context.Context, name string, job int64, frame []byte) error {
+				if limit, ok := ctx.Deadline(); !ok || time.Until(limit) > time.Second {
+					t.Fatal("unbounded frame submission")
+				}
+				if job != 0 || sent != "" || !c.has(name) || len(c.exif) != 0 {
+					t.Fatal("unexpected submission order or duplicate")
+				}
+				sent = name
+				checkJPEGSize(t, c.get(name), 400, 200)
+				checkJPEGSize(t, frame, 640, 320)
+				if !warm {
+					return context.DeadlineExceeded
+				}
+				return nil
+			})
+			if warm {
+				root, err := os.OpenRoot(filepath.Dir(path))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer root.Close()
+				info, err := os.Stat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				item, _ := candidate(filepath.Base(path), info.Size(), info.ModTime().UnixMilli())
+				w := warmer{store: c}
+				item.expected = thumbName(123)
+				if name, generated, _ := w.ensure(root, item); generated || name != "" || sent != "" {
+					t.Fatal("stale item")
+				}
+				item.expected = ""
+				for i := range 2 {
+					if name, generated, _ := w.ensure(root, item); name != sent || generated != (i == 0) {
+						t.Fatal("unexpected warmer result")
+					}
+				}
+				if sent == "" || c.warm.framesSent.Load() != 1 {
+					t.Fatal("missing warm frame")
+				}
+			} else {
+				for range 2 {
+					f, err := os.Open(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					var rw http.ResponseWriter = httptest.NewRecorder()
+					req := httptest.NewRequest("GET", "/api/files/cat?path=/photo.jpg&thumbnail=true", nil)
+					out, err := (previewer{}).Generate(f, nil, &rw, req)
+					if err != nil {
+						t.Fatal(err)
+					}
+					raw, err := io.ReadAll(out)
+					out.Close()
+					if err != nil {
+						t.Fatal(err)
+					}
+					checkJPEGSize(t, raw, 400, 200)
+				}
+				if sent == "" || c.warm.framesMissed.Load() != 1 || len(c.exif) != 1 || (<-c.exif).Thumb != sent {
+					t.Fatal("foreground frame failure suppressed receipt or repeated the read")
+				}
+			}
+			if entries, err := os.ReadDir(c.dir.Name()); err != nil || len(entries) != 1 || entries[0].Name() != sent {
+				t.Fatal("unexpected persistent files", err)
+			}
+		})
 	}
 }

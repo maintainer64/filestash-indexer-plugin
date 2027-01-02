@@ -1,12 +1,10 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"image/jpeg"
 	"io"
 	"net/http"
 	"os"
@@ -17,16 +15,17 @@ import (
 )
 
 type smartConfig struct {
-	EXIF        bool `json:"exif"`
-	Places      bool `json:"places"`
-	Faces       bool `json:"faces"`
-	Description bool `json:"description"`
-	Similar     bool `json:"similar"`
-	Paused      bool `json:"paused"`
-	ManualOnly  bool `json:"manual_only"`
-	PauseBusy   bool `json:"pause_busy"`
-	IntervalMS  int  `json:"interval_ms"`
-	IdleMinutes int  `json:"idle_minutes"`
+	EXIF           bool `json:"exif"`
+	Places         bool `json:"places"`
+	Faces          bool `json:"faces"`
+	Description    bool `json:"description"`
+	Similar        bool `json:"similar"`
+	Paused         bool `json:"paused"`
+	ManualOnly     bool `json:"manual_only"`
+	HighResolution bool `json:"high_resolution"`
+	PauseBusy      bool `json:"pause_busy"`
+	IntervalMS     int  `json:"interval_ms"`
+	IdleMinutes    int  `json:"idle_minutes"`
 }
 
 func (s smartConfig) enabled() bool {
@@ -48,6 +47,7 @@ func (s smartConfig) active(m string) bool {
 }
 
 type smartState struct {
+	frames              []analysisFrame
 	current             atomic.Pointer[smartConfig]
 	mu                  sync.Mutex
 	cache               *os.Root
@@ -100,7 +100,7 @@ func (c *catalog) initSmart() error {
  DELETE FROM smart_jobs WHERE thumb=NEW.key; DELETE FROM smart_tags WHERE thumb=NEW.key;
  DELETE FROM smart_hash WHERE thumb=NEW.key; DELETE FROM smart_vectors WHERE thumb=NEW.key;
  DELETE FROM smart_faces WHERE thumb=NEW.key;
- END;`)
+ END;` + originalSchema)
 	if err != nil {
 		return err
 	}
@@ -150,6 +150,9 @@ func (c *catalog) setSmartSettings(cfg smartConfig) error {
 	if err = tx.Commit(); err == nil {
 		old := c.smartSettings()
 		c.smart.current.Store(&cfg)
+		if !cfg.canAnalyzeFrames() {
+			c.smart.frames = nil
+		}
 		if old.Places && !cfg.Places {
 			c.clearCities()
 		}
@@ -168,16 +171,17 @@ func (c *catalog) setSmartSettings(cfg smartConfig) error {
 }
 
 type smartStatus struct {
-	Inference  bool            `json:"inference"`
-	Cache      bool            `json:"cache"`
-	Config     smartConfig     `json:"config"`
-	Ready      map[string]bool `json:"ready"`
-	Processed  int             `json:"processed"`
-	Pending    int             `json:"pending"`
-	Failed     int             `json:"failed"`
-	Missing    int             `json:"missing"`
-	Error      string          `json:"error,omitempty"`
-	Installing string          `json:"installing,omitempty"`
+	Originals  originalProgress `json:"originals"`
+	Inference  bool             `json:"inference"`
+	Cache      bool             `json:"cache"`
+	Config     smartConfig      `json:"config"`
+	Ready      map[string]bool  `json:"ready"`
+	Processed  int              `json:"processed"`
+	Pending    int              `json:"pending"`
+	Failed     int              `json:"failed"`
+	Missing    int              `json:"missing"`
+	Error      string           `json:"error,omitempty"`
+	Installing string           `json:"installing,omitempty"`
 }
 
 func (c *catalog) smartStatus(ctx context.Context) (smartStatus, error) {
@@ -193,6 +197,9 @@ func (c *catalog) smartStatus(ctx context.Context) (smartStatus, error) {
 	err := c.db.QueryRowContext(ctx, `SELECT count(*) FILTER(WHERE n=0),count(*) FILTER(WHERE n=3),count(*) FILTER(WHERE n=2),count(*) FILTER(WHERE n=1)
  FROM (SELECT thumb,max(CASE state WHEN 'pending' THEN 3 WHEN 'failed' THEN 2 WHEN 'missing' THEN 1 ELSE 0 END) n
  FROM smart_jobs JOIN smart_modules USING(module) WHERE active=1 GROUP BY thumb)`).Scan(&s.Processed, &s.Pending, &s.Failed, &s.Missing)
+	if err == nil {
+		err = c.originalProgress(ctx, &s.Originals)
+	}
 	return s, err
 }
 func strictSmart(r *http.Request, v any) bool {
@@ -217,6 +224,11 @@ func (c *catalog) smartAdmin(w http.ResponseWriter, r *http.Request) {
 		switch in.Action {
 		case "":
 			err = c.setSmartSettings(*in.Config)
+		case "sample_originals", "backfill_originals":
+			err = c.queueOriginals(ctx, in.Action == "sample_originals")
+		case "cancel_originals":
+			_, err = c.db.ExecContext(ctx, "DELETE FROM smart_originals WHERE state='waiting'")
+			wake(c.notice)
 		case "sample":
 			err = c.smartSample(ctx)
 		case "backfill":
@@ -339,21 +351,25 @@ func (c *catalog) nextSmart(ctx context.Context, e *smartEngine) (bool, error) {
 	var key string
 	var modules []string
 	ready := smartReady(c.smartDir)
-	for m, ok := range ready {
-		if !ok || !c.smartSettings().active(m) {
-			continue
-		}
-		var candidate string
-		err := c.db.QueryRowContext(ctx, "SELECT thumb FROM smart_jobs WHERE state='pending' AND module=? ORDER BY thumb LIMIT 1", m).Scan(&candidate)
-		if err != nil && err != sql.ErrNoRows {
-			return false, err
-		}
-		if candidate != "" && (key == "" || candidate < key) {
-			key = candidate
-		}
-	}
+	frame := c.popFrame()
+	key = frame.key
 	if key == "" {
-		return false, nil
+		for m, ok := range ready {
+			if !ok || !c.smartSettings().active(m) {
+				continue
+			}
+			var candidate string
+			err := c.db.QueryRowContext(ctx, "SELECT thumb FROM smart_jobs WHERE state='pending' AND module=? ORDER BY thumb LIMIT 1", m).Scan(&candidate)
+			if err != nil && err != sql.ErrNoRows {
+				return false, err
+			}
+			if candidate != "" && (key == "" || candidate < key) {
+				key = candidate
+			}
+		}
+		if key == "" {
+			return false, nil
+		}
 	}
 	rows, err := c.db.QueryContext(ctx, "SELECT module FROM smart_jobs WHERE thumb=? AND state='pending'", key)
 	if err != nil {
@@ -374,14 +390,15 @@ func (c *catalog) nextSmart(ctx context.Context, e *smartEngine) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	raw, readErr := readSmartThumb(c.smart.cache, key)
-	var pic *smartImage
-	if readErr == nil {
-		img, err := jpeg.Decode(bytes.NewReader(raw))
-		if err == nil {
-			pic = smartPixels(img)
-		}
+	if len(modules) == 0 {
+		return true, nil
 	}
+	// A producer may have committed the job between our empty RAM poll
+	// and the database lookup. Claim its frame before falling back to cache.
+	if frame.key == "" {
+		frame = c.takeFrame(key)
+	}
+	pic, thumb := c.analysisInputs(key, frame.data, modules)
 	for _, m := range modules {
 		cfg := c.smartSettings()
 		if cfg.Paused || !cfg.active(m) || ctx.Err() != nil {
@@ -389,9 +406,13 @@ func (c *catalog) nextSmart(ctx context.Context, e *smartEngine) (bool, error) {
 		}
 		state := "done"
 		var out smartResult
-		if pic == nil {
+		input := pic
+		if m == "similar" {
+			input = thumb
+		}
+		if input == nil {
 			state = "missing"
-		} else if out, err = e.analyze(pic, m); err != nil {
+		} else if out, err = e.analyze(input, m); err != nil {
 			state = "failed"
 			c.smart.mu.Lock()
 			c.smart.failure = m + ": analysis failed"

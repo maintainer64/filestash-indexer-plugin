@@ -138,6 +138,8 @@ Use the service token. This queue exchanges jobs and receipts with an external c
 - `GET /v1/thumbnails` returns `cache_gib`, `total`, `ready`, `failed` and up to 24 `tasks`. A task provides `id`, `key` and, for creation, `path`, `bytes` and `modified_ms`. Zero-valued optional fields can be omitted. A task with `remove: true` refers only to a cached key. Jobs may repeat until acknowledged.
 - `wait=1` waits up to one minute when idle. `remove=1` requests only removals. `after=N` instead lists up to 500 ready `id` and `key` pairs above the given nonnegative ID, in ascending order. Empty task lists can be `null`.
 - `POST /v1/thumbnails/ack` accepts 1–500 receipts, up to 32 KiB, with exactly `Content-Type: application/json`. A body such as `[{"id":42,"state":"ready"}]` acknowledges a completed job. Use `retry` to defer a failure by 24 hours, `missing` to requeue a missing ready entry, or `removed` to acknowledge cache removal. A successful transaction returns `{}`.
+- A compatible Windows worker requests `GET /v1/thumbnails?frames=1` to declare support for larger images. When the response has `frames: true`, the worker can use the same original read to create a thumbnail and an analysis frame. A task with `frame_only: true` is a separate administrator-requested read, including on a cache hit. Only workers advertising support receive those tasks. The worker checks the file version before and after decoding.
+- Send the oriented, metadata-free JPEG with the service token to `POST /v1/thumbnails/frame?key=<versioned-key>` before acknowledging the thumbnail. Use `Content-Type: image/jpeg`, omit `Origin` and limit the body to 2 MiB with a long edge of 401–1600 pixels. For a frame-only job append `&job=<id>`. A successful POST returns HTTP 204. Acknowledge the frame-only job ID with `frame_sent` on success or `frame_failed` to fall back to the regular cached preview. Keep the service API on loopback.
 
 ## Errors and monitoring
 
@@ -155,7 +157,19 @@ With the administrative credential, `GET /v1/admin/smart` reports the current `c
 
 After installation, enable `description` in the saved configuration. Set `manual_only: true` in the configuration to suppress automatic queueing on new preview receipts. Existing jobs continue. `{"action":"sample"}` selects up to 500 distinct ready photo keys in stable key order before assigning modules. It does not enumerate the cache. `{"action":"backfill"}` queues missing work for existing keys. Adding `description` does not require a catalog rebuild. `{"action":"retry"}` retries missing and failed work. All three queue actions use the saved module selection and never regenerate a thumbnail.
 
-Administrators can list counts with `GET /v1/admin/places` or `GET /v1/admin/people`. The latter supports POST with an `id` and an `action` of `rename` (add `name`), `merge` (add `target`), `split` (add `path`), or `ignore`. These actions edit catalog labels only.
+Set `config.high_resolution` to `true` to let the Windows x64 indexer use larger frames for `faces` and `description`. The default is `false`. Automatic delivery requires the Windows preview worker, a cache miss, an active installed model and both `paused` and `manual_only` set to `false`. Enabling the option does not queue the archive. Frames wait in bounded memory and can expire. After a restart, overflow or failed delivery, pending jobs can use the regular cached thumbnail up to 400 pixels. The `similar` module always uses that thumbnail.
+
+**Archive reads require a separate decision.** Obtain administrator confirmation before either of the following POST actions on `/v1/admin/smart`. They authorize reading original photos from disk even with `manual_only` enabled. Require `high_resolution`, a configured cache and at least one of `faces` or `description`. Install every enabled vision model first. The preview worker yields to interactive use and its cache space limits.
+
+| JSON request | Scope |
+| --- | --- |
+| `{"action":"sample_originals"}` | Random sample of up to 500 distinct eligible photo versions with outstanding analysis. |
+| `{"action":"backfill_originals"}` | All remaining eligible versions. This can keep the disk busy for a long time. |
+| `{"action":"cancel_originals"}` | Cancel waiting reads. Already issued reads may finish. Received jobs and completed results remain. |
+
+Use `config.paused` to pause both processing and new archive reads. The response field `originals` describes the latest archive request. It contains `total`, `waiting` for a worker receipt, `received` for accepted frames and `fallback` for reads redirected to the thumbnail cache. Check the ordinary `pending`, `processed`, `missing` and `failed` counters for analysis progress. An accepted frame can still be waiting for a model. Wait for `waiting` to reach zero before starting another batch.
+
+Administrators can list counts with `GET /v1/admin/places` or `GET /v1/admin/people`. The latter supports POST with an `id` and an `action` of `rename` (add `name`), `cover` or `split` (add `path`), `merge` (add `target`), `merge_many` (add `sources`), or `ignore`. These actions update the catalog only.
 
 The Windows worker submits version-bound receipts to `POST /v1/thumbnails/exif` using the service credential. A `cached` event for an interactive cache write carries a versioned `key` and no job ID in the thumbnail acknowledgement array. Never expose the service API to the browser.
 
@@ -167,4 +181,13 @@ An upgrade leaves old videos alone. To process existing videos, POST `{"action":
 
 ## Shared portrait changes on Windows
 
-The signed-in Filestash library exposes `GET /api/files/library?mode=people` and `POST /api/files/library/people`. The response contains `people` and optional `truncated`. Each group has a numeric `id`, `name`, `count`, relative photo path `cover` and normalized `box` with x, y, width and height. Use the same-origin library UI. These calls require a full-library editable cookie session, the Filestash request header and HTTPS. Writes check the origin, the root and the selected groups. The proxy accepts only `rename` with `name`, `cover` with `path` and `merge` with `target`. The source group is `id`. All edits are shared. The indexer and its admin credential remain private. Mobile clients, shared links and MCP cannot write through these routes.
+The signed-in Filestash library exposes `GET /api/files/library?mode=people` and `POST /api/files/library/people`. The response contains `people` and optional `truncated`. Each group has a numeric `id`, `name`, `count`, relative photo path `cover` and normalized `box` with x, y, width and height. Use the same-origin library UI. These calls require a full-library editable cookie session, the Filestash request header and HTTPS. Writes check the origin, the root and all selected groups. All edits are shared. The indexer and its admin credential remain private. Mobile clients, shared links and MCP cannot write through these routes.
+
+Send exactly three fields. For `rename` or `cover`, include the group's `id` and its new `name` or `path`, respectively. Both routes for editing people accept the following merge formats.
+
+| JSON request | Result |
+| --- | --- |
+| `{"action":"merge","id":4,"target":1}` | Group 4 joins group 1. |
+| `{"action":"merge_many","id":1,"sources":[4,2]}` | Group 1 is the destination. Groups 4 and 2 join it in a single transaction. |
+
+The batch accepts 1–50 distinct source IDs, all different from the destination. IDs must be positive JavaScript-safe integers. If any group is unavailable, the models are incompatible or any two groups share a photo, the entire merge fails. The destination keeps its name and selected cover, inheriting missing choices in source order. There is no automatic undo.

@@ -22,6 +22,7 @@ var foreground, lastRequest atomic.Int64
 
 type warmStats struct {
 	running, total, checked, ready, failed, generated, limited, indexErrors atomic.Int64
+	framesSent, framesMissed                                                atomic.Int64
 }
 
 func writeThumbMetrics(w io.Writer) {
@@ -34,6 +35,7 @@ func writeThumbMetrics(w io.Writer) {
 	used, n, budget := c.used, c.lru.Len(), c.budget
 	c.mu.Unlock()
 	s := &c.warm
+	fmt.Fprintf(w, "filestash_analysis_frames_sent_total %d\nfilestash_analysis_frames_missed_total %d\n", s.framesSent.Load(), s.framesMissed.Load())
 	fmt.Fprintf(w, "filestash_thumb_enabled 1\nfilestash_thumb_bytes %d\nfilestash_thumb_entries %d\n", used, n)
 	if budget == 0 {
 		fmt.Fprintln(w, "filestash_thumb_limit_pending 1")
@@ -59,6 +61,7 @@ func startStore(v *videos) {
 		return
 	}
 	c.exif = make(chan exifPhoto, 128)
+	c.frameClient = &files.CatalogClient{}
 	go c.deliverExif()
 	persistent.Store(c)
 	go func() {
@@ -76,6 +79,7 @@ type warmItem struct {
 	path, mime, expected string
 	generation           uint64
 	size, modified       int64
+	frameID              int64 // positive only for an explicit original-quality sample
 	video                bool
 }
 
@@ -224,7 +228,7 @@ func (w *warmer) process(job files.ThumbnailJob, generation uint64) (string, err
 	if generation != w.store.generation.Load() {
 		return "", nil
 	}
-	if !cacheName(job.Key) {
+	if !cacheName(job.Key) || job.FrameOnly && (job.Remove || job.ID <= 0) {
 		return "", errors.New("invalid key")
 	}
 	if job.Remove {
@@ -241,10 +245,15 @@ func (w *warmer) process(job files.ThumbnailJob, generation uint64) (string, err
 		return "removed", nil
 	}
 	item, ok := candidate(job.Path, job.Size, job.Modified)
-	if !ok {
+	if job.FrameOnly {
+		if !ok || item.video {
+			return "frame_failed", nil
+		}
+		item.frameID = job.ID
+	} else if !ok {
 		return "retry", nil
 	}
-	if w.store.has(job.Key) {
+	if !job.FrameOnly && w.store.has(job.Key) {
 		return "ready", nil
 	}
 	if !w.store.roomForWarm() || !diskAvailable(w.store.dir.Name()) {
@@ -261,22 +270,31 @@ func (w *warmer) process(job files.ThumbnailJob, generation uint64) (string, err
 	if generation != w.store.generation.Load() {
 		return "", nil
 	}
-	if w.store.has(job.Key) {
+	if !job.FrameOnly && w.store.has(job.Key) {
 		return "ready", nil
 	}
 	started := time.Now()
 	root, err := os.OpenRoot(w.source)
 	if err != nil {
+		if job.FrameOnly {
+			return "frame_failed", nil
+		}
 		return "", err
 	}
 	item.expected, item.generation = job.Key, generation
-	name, generated := w.ensure(root, item)
+	name, generated, sent := w.ensure(root, item)
 	root.Close()
 	if generated {
 		w.store.warm.generated.Add(1)
 	}
-	if generated || name == "" {
+	if generated || name == "" || job.FrameOnly {
 		time.Sleep(min(15*time.Second, max(300*time.Millisecond, 3*time.Since(started))))
+	}
+	if job.FrameOnly {
+		if sent {
+			return "frame_sent", nil
+		}
+		return "frame_failed", nil
 	}
 	if name != "" {
 		return "ready", nil
@@ -287,28 +305,28 @@ func (w *warmer) process(job files.ThumbnailJob, generation uint64) (string, err
 	return "retry", nil
 }
 
-func (w *warmer) ensure(root *os.Root, item warmItem) (string, bool) {
+func (w *warmer) ensure(root *os.Root, item warmItem) (string, bool, bool) {
 	// A malformed media item must not terminate the server during prefetch.
 	defer func() { _ = recover() }()
 	local, err := filepath.Localize(item.path)
 	if err != nil {
-		return "", false
+		return "", false, false
 	}
 	f, err := root.Open(local)
 	if err != nil {
-		return "", false
+		return "", false, false
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Size() != item.size || info.ModTime().UnixMilli() != item.modified {
-		return "", false
+		return "", false, false
 	}
 	name := identity(f, item.mime)
 	if name == "" || (item.expected != "" && item.expected != name) {
-		return "", false
+		return "", false, false
 	}
-	if w.store.has(name) {
-		return name, false
+	if item.frameID == 0 && w.store.has(name) {
+		return name, false, false
 	}
 	gate := slot
 	if item.video {
@@ -316,38 +334,44 @@ func (w *warmer) ensure(root *os.Root, item warmItem) (string, bool) {
 	}
 	gate <- struct{}{}
 	defer func() { <-gate }()
-	if w.store.has(name) {
-		return name, false
+	cached := w.store.has(name)
+	if item.frameID == 0 && cached {
+		return name, false, false
 	}
 	if item.generation != w.store.generation.Load() || !w.store.roomForWarm() {
-		return "", false
+		return "", false, false
 	}
-	var data, source []byte
+	var data, source, frame []byte
 	if item.video {
 		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		defer cancel()
 		data, err = w.video.poster(ctx, f)
 	} else {
 		if info.Size() > maxFile {
-			return "", false
+			return "", false, false
 		}
 		source, err = io.ReadAll(io.LimitReader(f, maxFile+1))
-		if err != nil || len(source) > maxFile {
-			return "", false
+		if err != nil || int64(len(source)) != info.Size() {
+			return "", false, false
 		}
-		data, err = render(source, thumb, item.mime)
+		data, frame, err = render(source, thumb, item.mime, item.frameID > 0 || w.store.frames.Load())
 	}
+	// Even on a sample with an existing cache entry, remember rechecks
+	// the handle's identity after the decode and leaves the entry intact.
 	if err != nil || !w.store.remember(f, item.mime, name, data, true) {
-		return "", false
+		return "", false, false
 	}
+	var sent bool
 	if !item.video {
 		w.store.queueExif(name, item.mime, source)
+		sent = w.store.offerFrame(context.Background(), name, item.frameID, frame, 750*time.Millisecond)
 	}
-	return name, true
+	return name, !cached, sent
 }
 
 func (c *thumbStore) setExif(batch files.ThumbnailBatch) {
 	c.analysis.Store(batch.Analysis)
+	c.frames.Store(batch.Analysis && batch.Frames)
 	var mode uint32
 	if batch.EXIF {
 		mode = 1
@@ -356,6 +380,29 @@ func (c *thumbStore) setExif(batch files.ThumbnailBatch) {
 		}
 	}
 	c.metadata.Store(mode)
+}
+
+type frameSender interface {
+	SubmitFrame(context.Context, string, int64, []byte) error
+}
+
+// The image decoder slot serializes calls to this dedicated client. Submit
+// only after remember verified the source version and before the ordinary
+// receipt can start inference. A full or offline indexer still gets its
+// receipt and can use the 400 px thumbnail without reopening the original.
+func (c *thumbStore) offerFrame(parent context.Context, name string, job int64, frame []byte, timeout time.Duration) bool {
+	// Manual samples explicitly request a frame even with automatic work off.
+	if (job == 0 && !c.frames.Load()) || c.frameClient == nil || len(frame) == 0 {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+	if err := c.frameClient.SubmitFrame(ctx, name, job, frame); err != nil {
+		c.warm.framesMissed.Add(1)
+		return false
+	}
+	c.warm.framesSent.Add(1)
+	return true
 }
 
 // Extract only after the cache has accepted this exact version, while the
