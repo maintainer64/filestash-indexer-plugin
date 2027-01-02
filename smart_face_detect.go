@@ -5,7 +5,6 @@ import (
 	"errors"
 	"math"
 	"slices"
-	"strconv"
 )
 
 type faceCandidate struct {
@@ -19,7 +18,7 @@ func (a faceCandidate) overlap(b faceCandidate) float64 {
 	return w * h / (a.w*a.h + b.w*b.h - w*h)
 }
 
-// Fit YuNet's five landmarks to the ArcFace 112-pixel template, then
+// Fit SCRFD's five landmarks to the ArcFace 112-pixel template, then
 // invert that similarity for our destination-to-source sampler. Fitting
 // directly in reverse would shrink the crop when landmarks are noisy.
 func alignSmartFace(points []float64) (smartWarp, bool) {
@@ -71,7 +70,7 @@ func (p *smartImage) fitFace(w, h float64, points []float64) (smartWarp, bool) {
 	return align, ok && math.Hypot(align.a, align.b) < 6*factor
 }
 
-// YuNet coordinates have already been mapped back through the letterbox.
+// SCRFD coordinates have already been mapped back through the letterbox.
 // Normalized coordinates also fit the thumbnail of the same oriented frame.
 func (f faceCandidate) bounds(p *smartImage) ([4]float64, bool) {
 	w, h := float64(p.w), float64(p.h)
@@ -82,56 +81,55 @@ func (f faceCandidate) bounds(p *smartImage) ([4]float64, bool) {
 
 const faceDimensions = 512
 
-// AuraFace v1 glintr100.onnx begins directly with a convolution. Match
-// InsightFace's ArcFace input: aligned RGB, NCHW, normalized to [-1,1].
-func auraFaceInput(p *smartImage, align smartWarp) smartTensor {
+// The pinned Immich Buffalo L recognition model takes aligned RGB, not BGR.
+func buffaloFaceInput(p *smartImage, align smartWarp) smartTensor {
 	const scale = 1 / 127.5
-	return p.tensor("data", 112, align, false, [3]float32{127.5, 127.5, 127.5}, [3]float32{scale, scale, scale})
+	return p.tensor("input.1", 112, align, false, [3]float32{127.5, 127.5, 127.5}, [3]float32{scale, scale, scale})
 }
 
 func (e *smartEngine) encodeFace(p *smartImage, align smartWarp) ([]float32, error) {
-	out, err := e.ort.infer(e.dir, smartAura, []smartTensor{auraFaceInput(p, align)}, []string{"1333"})
+	out, err := e.ort.infer(e.dir, smartRecognize, []smartTensor{buffaloFaceInput(p, align)}, []string{"683"})
 	if err != nil {
 		return nil, err
 	}
 	if len(out) != 1 {
-		return nil, errors.New("unexpected AuraFace output count")
+		return nil, errors.New("unexpected Buffalo L output count")
 	}
 	return unitVector(out[0], faceDimensions)
 }
 
-func (e *smartEngine) faces(p *smartImage) ([][]float32, [][4]float64, error) {
-	warp := p.resize(640, false)
-	unit := [3]float32{1, 1, 1}
-	input := p.tensor("input", 640, warp, true, [3]float32{}, unit)
-	var names []string
-	for _, stride := range []int{8, 16, 32} {
-		for _, prefix := range []string{"cls_", "obj_", "bbox_", "kps_"} {
-			names = append(names, prefix+strconv.Itoa(stride))
-		}
-	}
-	out, err := e.ort.infer(e.dir, smartYunet, []smartTensor{input}, names)
-	if err != nil {
-		return nil, nil, err
-	}
-	if len(out) != len(names) {
-		return nil, nil, errors.New("unexpected YuNet output count")
+const detectorSize = 640
+
+// SCRFD anchors use the top left of a padded canvas as their origin.
+// Crops for recognition always refer back to the full analysis frame.
+func detectorInput(p *smartImage) (smartTensor, float64) {
+	scale := float64(max(p.w, p.h)) / detectorSize
+	warp := smartWarp{a: scale, x: (scale - 1) / 2, y: (scale - 1) / 2}
+	const k = 1.0 / 128
+	return p.tensor("input.1", detectorSize, warp, false, [3]float32{127.5, 127.5, 127.5}, [3]float32{k, k, k}), scale
+}
+
+// Two anchors per cell, with separate score, box and landmark heads for
+// strides 8, 16 and 32. Distances and keypoint offsets are in stride units.
+func decodeSCRFD(p *smartImage, scale float64, heads [][]float32) ([]faceCandidate, error) {
+	if len(heads) != 9 || !(scale > 0) {
+		return nil, errors.New("unexpected SCRFD heads")
 	}
 	var all []faceCandidate
 	for level, stride := range []int{8, 16, 32} {
-		dim := 640 / stride
-		cls, obj, box, kps := out[level*4], out[level*4+1], out[level*4+2], out[level*4+3]
-		if len(cls) != dim*dim || len(obj) != len(cls) || len(box) != 4*len(cls) || len(kps) != 10*len(cls) {
-			return nil, nil, errors.New("unexpected YuNet output")
+		dim := detectorSize / stride
+		scores, box, kps := heads[level], heads[3+level], heads[6+level]
+		if len(scores) != 2*dim*dim || len(box) != 4*len(scores) || len(kps) != 10*len(scores) {
+			return nil, errors.New("unexpected SCRFD tensor shape")
 		}
-		for i, pred := range cls {
-			score := math.Sqrt(float64(max(0, min(1, pred)) * max(0, min(1, obj[i]))))
-			if score < .83 {
+		step := float64(stride) * scale
+		for i, score := range scores {
+			if !(score >= .7 && score <= 1) {
 				continue
 			}
-			step := float64(stride) * warp.a
-			x, y := float64(i%dim)*step+warp.x, float64(i/dim)*step+warp.y
-			w, h := math.Exp(float64(box[4*i+2]))*step, math.Exp(float64(box[4*i+3]))*step
+			x, y := float64(i/2%dim)*step, float64(i/2/dim)*step
+			left, top := x-float64(box[4*i])*step, y-float64(box[4*i+1])*step
+			w, h := x+float64(box[4*i+2])*step-left, y+float64(box[4*i+3])*step-top
 			var points [10]float64
 			for j := 0; j < 10; j += 2 {
 				points[j] = x + float64(kps[10*i+j])*step
@@ -141,28 +139,47 @@ func (e *smartEngine) faces(p *smartImage) ([][]float32, [][4]float64, error) {
 			if !ok {
 				continue
 			}
-			all = append(all, faceCandidate{x + float64(box[4*i])*step - w/2, y + float64(box[4*i+1])*step - h/2, w, h, score, align})
+			f := faceCandidate{left, top, w, h, float64(score), align}
+			if _, visible := f.bounds(p); visible {
+				all = append(all, f)
+			}
 		}
 	}
-	slices.SortFunc(all, func(a, b faceCandidate) int { return cmp.Compare(b.score, a.score) })
-	var kept []faceCandidate
-	var vectors [][]float32
-	var boxes [][4]float64
+	slices.SortStableFunc(all, func(a, b faceCandidate) int { return cmp.Compare(b.score, a.score) })
+	kept := all[:0]
 	for _, f := range all {
-		bounds, visible := f.bounds(p)
-		if !visible || slices.ContainsFunc(kept, func(x faceCandidate) bool { return f.overlap(x) > .3 }) {
+		if slices.ContainsFunc(kept, func(other faceCandidate) bool { return f.overlap(other) > .4 }) {
 			continue
 		}
 		kept = append(kept, f)
+		// Bound work on adversarial images without discarding ordinary groups.
+		if len(kept) == 128 {
+			break
+		}
+	}
+	return kept, nil
+}
+
+func (e *smartEngine) faces(p *smartImage) ([][]float32, [][4]float64, error) {
+	input, scale := detectorInput(p)
+	out, err := e.ort.infer(e.dir, smartDetect, []smartTensor{input}, []string{"448", "471", "494", "451", "474", "497", "454", "477", "500"})
+	if err != nil {
+		return nil, nil, err
+	}
+	kept, err := decodeSCRFD(p, scale, out)
+	if err != nil {
+		return nil, nil, err
+	}
+	var vectors [][]float32
+	var boxes [][4]float64
+	for _, f := range kept {
+		bounds, _ := f.bounds(p)
 		v, err := e.encodeFace(p, f.align)
 		if err != nil {
 			return nil, nil, err
 		}
 		vectors = append(vectors, v)
 		boxes = append(boxes, bounds)
-		if len(kept) == 12 {
-			break
-		}
 	}
 	return vectors, boxes, nil
 }

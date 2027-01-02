@@ -14,7 +14,8 @@ import (
 	"modernc.org/sqlite"
 )
 
-const descriptionCutoff = 0.25
+// Calibrated separately from the old CLIP model. This is cosine similarity, not a probability.
+const descriptionCutoff = 0.085
 
 // Text and image encoding share one CPU worker. The bounded mailbox lets a
 // cancelled request leave immediately without queuing another expensive pass.
@@ -52,7 +53,7 @@ func (c *catalog) textEmbedding(ctx context.Context, term string) []byte {
 	}
 }
 
-// Cosine similarity for unit-length CLIP embeddings. Avoid allocating two
+// Cosine similarity for unit-length SigLIP 2 embeddings. Avoid allocating two
 // float slices for every matching image. Non-matching model versions, invalid
 // vectors and absent rows cannot produce a positive score.
 func init() {
@@ -63,7 +64,7 @@ func init() {
 	sqlite.MustRegisterDeterministicScalarFunction("clip_score", 2, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
 		a, _ := args[0].([]byte)
 		b, _ := args[1].([]byte)
-		if len(a) != 512*4 || len(b) != len(a) {
+		if len(a) != textOutputSize*4 || len(b) != len(a) {
 			return nil, nil
 		}
 		var sum float64

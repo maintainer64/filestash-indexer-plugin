@@ -26,3 +26,6 @@ __pycache__/
 *.oidc
 filestash-admin.txt
 local.env
+
+*.onnx
+*.model

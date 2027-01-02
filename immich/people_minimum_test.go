@@ -7,7 +7,7 @@ import (
 
 // Only the fixture owns a writable connection. The bridge must react to a
 // metadata-only update without a changed asset version or a fresh login.
-func TestPeopleMinimumAcrossSnapshotAndSync(t *testing.T) {
+func TestSinglePortraitAcrossSnapshotAndSync(t *testing.T) {
 	f := newCatalogFixture(t)
 	f.exec(`INSERT INTO files VALUES
         ('a.jpg','photo',5,11,12,'a','a'),
@@ -19,7 +19,7 @@ func TestPeopleMinimumAcrossSnapshotAndSync(t *testing.T) {
         CREATE TABLE smart_people(id INTEGER PRIMARY KEY, name TEXT, ignored INTEGER);
         INSERT INTO smart_people VALUES(1,'',0),(2,'Ada',0);
         CREATE TABLE smart_faces(thumb TEXT,n INTEGER,person INTEGER);
-        INSERT INTO smart_faces VALUES('a',0,1),('b',0,1),('b',1,2),('a',2,1);
+        INSERT INTO smart_faces VALUES('b',0,1);
         CREATE TABLE smart_boxes(thumb TEXT,n INTEGER,box TEXT);
         INSERT INTO smart_boxes SELECT thumb,n,'[0,0,0.4,0.4]' FROM smart_faces;`)
 	reader := f.reader()
@@ -43,48 +43,32 @@ func TestPeopleMinimumAcrossSnapshotAndSync(t *testing.T) {
 		return portraitRequest(t, nil, snap, snap.photos, "GET", "people", 200).Body.Bytes()
 	}
 	initial := refresh("PersonV1", "AssetFaceV3")
-	if initial[0].Data.(map[string]any)["name"] != "Ada" {
-		t.Fatal("unnamed pair exposed")
-	}
+	id := initial[0].Data.(map[string]any)["id"].(string)
 	checkMobileFields(t, people(), `{"total":1}`)
-	for _, a := range snap.items {
-		for _, face := range snap.photos.People[a.ID] {
-			if face.Name != "Ada" {
-				t.Fatal("pending group in asset detail")
-			}
-		}
+	if !bytes.Contains(people(), []byte(id)) || len(snap.photos.People) != 1 {
+		t.Fatal("missing single-image group")
 	}
-	f.exec("DELETE FROM files WHERE path='alias.jpg'; DELETE FROM smart_faces WHERE n=2")
 	refresh()
-	// No authorization to count captures unavailable in this snapshot.
+	// Keep the first face as the cover regardless of the generated asset IDs.
 	f.exec(`INSERT INTO smart_faces VALUES('c',0,1);
-          INSERT INTO smart_boxes VALUES('c',0,'[0,0,0.4,0.4]');
+          INSERT INTO smart_boxes VALUES('c',0,'[0,0,0.2,0.2]');
           INSERT INTO dirty VALUES('c.jpg',0)`)
 	refresh()
 	f.exec("DELETE FROM dirty")
-	appeared := refresh("PersonV1", "AssetFaceV3", "AssetFaceV3", "AssetFaceV3")
-	id := appeared[0].Data.(map[string]any)["id"].(string)
-	checkMobileFields(t, people(), `{"total":2}`)
-	if !bytes.Contains(people(), []byte(id)) {
-		t.Fatal("missing three-image group")
-	}
-	refresh()
-	f.exec("DELETE FROM smart_faces WHERE thumb='b' AND person=1")
-	gone := refresh("PersonDeleteV1", "AssetFaceDeleteV1", "AssetFaceDeleteV1", "AssetFaceDeleteV1")
-	if gone[0].Data.(map[string]any)["personId"] != id {
-		t.Fatal("wrong person removed")
-	}
-	portraitRequest(t, nil, snap, snap.photos, "GET", "people/"+id, 404)
+	refresh("AssetFaceV3")
 	f.exec("UPDATE smart_people SET name='Jane' WHERE id=1")
-	named := refresh("PersonV1", "AssetFaceV3", "AssetFaceV3")
-	if named[0].Data.(map[string]any)["id"] != id {
-		t.Fatal("renaming a pending group changed identity")
+	renamed := refresh("PersonV1")
+	if renamed[0].Data.(map[string]any)["id"] != id {
+		t.Fatal("renaming a group changed identity")
 	}
 	hits := portraitRequest(t, nil, snap, snap.photos, "GET", "search/person?name=jane", 200)
 	if !bytes.Contains(hits.Body.Bytes(), []byte(id)) {
 		t.Fatal("named pair missing from search")
 	}
 	f.exec("UPDATE smart_people SET name='' WHERE id=1")
+	refresh("PersonV1")
+	f.exec("UPDATE smart_people SET ignored=1 WHERE id=1")
 	refresh("PersonDeleteV1", "AssetFaceDeleteV1", "AssetFaceDeleteV1")
+	portraitRequest(t, nil, snap, snap.photos, "GET", "people/"+id, 404)
 	refresh()
 }

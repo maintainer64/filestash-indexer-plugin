@@ -7,9 +7,9 @@ import (
 
 const searchImageSize = 224
 
-// Xenova/clip-vit-base-patch32 uses Pillow bicubic resampling (a = -0.5).
-// Widen the kernel when shrinking, crop at integer coordinates and compute
-// only the central 224 samples even for very long panoramas.
+// Match Immich ViT-B-16-SigLIP2__webli/visual/preprocess_cfg.json.
+// Use Pillow bicubic resampling (a = -0.5) over the entire frame. The two
+// axes scale independently, including panoramas and portrait shots.
 type searchImageFilter struct {
 	first   int
 	weights []int32
@@ -17,17 +17,15 @@ type searchImageFilter struct {
 
 const searchImagePrecision = 1 << 22 // Pillow's fixed-point RGB coefficients
 
-func searchImageFilters(size, shortest int) [searchImageSize]searchImageFilter {
-	scaled := size * searchImageSize / shortest
-	offset := (scaled - searchImageSize) / 2
-	step := float64(size) / float64(scaled)
+func searchImageFilters(size int) [searchImageSize]searchImageFilter {
+	step := float64(size) / searchImageSize
 	width := max(1.0, step)
 	var filters [searchImageSize]searchImageFilter
 	stride := int(math.Ceil(4*width)) + 1
 	weights := make([]int32, len(filters)*stride)
 	raw := make([]float64, stride)
 	for i := range filters {
-		center := (float64(offset+i) + .5) * step
+		center := (float64(i) + .5) * step
 		first := max(0, int(center-2*width+.5))
 		end := min(size, int(center+2*width+.5))
 		total := 0.0
@@ -72,41 +70,39 @@ func searchImageTensor(p *smartImage) (smartTensor, error) {
 		return smartTensor{}, errors.New("invalid search image")
 	}
 	const n = searchImageSize
-	horizontal := searchImageFilters(p.w, min(p.w, p.h))
-	vertical := searchImageFilters(p.h, min(p.w, p.h))
+	horizontal := searchImageFilters(p.w)
+	vertical := searchImageFilters(p.h)
 	rows := make([][3]float32, n*p.h)
 	for y := range p.h {
 		for x, f := range horizontal {
 			rows[y*n+x] = f.sample(p.rgb[y*p.w:], 1)
 		}
 	}
-	mean := [3]float32{.48145466, .4578275, .40821073}
-	std := [3]float32{.26862954, .26130258, .27577711}
 	pixels := make([]float32, 3*n*n)
 	for y, f := range vertical {
 		for x := range n {
 			rgb := f.sample(rows[x:], n)
 			for c, v := range rgb {
-				pixels[(c*n+y)*n+x] = (v/255 - mean[c]) / std[c]
+				pixels[(c*n+y)*n+x] = (v/255 - .5) / .5
 			}
 		}
 	}
 	return smartTensor{name: "pixel_values", shape: []int64{1, 3, n, n}, pixels: pixels}, nil
 }
 
-// The multilingual text encoder projects into the ViT-B/32 space. TinyCLIP
-// embeddings have the same length but cannot be compared with these vectors.
+// The model's attention pooling head combines all 196 patches. Only its
+// output is in the same space as the SigLIP 2 text vectors.
 func (e *smartEngine) encodeSearchImage(p *smartImage) ([]float32, error) {
 	input, err := searchImageTensor(p)
 	if err != nil {
 		return nil, err
 	}
-	out, err := e.ort.infer(e.dir, smartVisionModel, []smartTensor{input}, []string{"image_embeds"})
+	out, err := e.ort.infer(e.dir, smartVisionModel, []smartTensor{input}, []string{"pooler_output"})
 	if err != nil {
 		return nil, err
 	}
 	if len(out) != 1 {
 		return nil, errors.New("missing image embedding")
 	}
-	return unitVector(out[0], 512)
+	return unitVector(out[0], textOutputSize)
 }

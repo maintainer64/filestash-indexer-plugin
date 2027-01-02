@@ -83,11 +83,16 @@ func TestTransientFrame(t *testing.T) {
 	}
 	checkJPEGSize(t, small, 200, 400)
 	checkJPEGSize(t, frame, 800, 1600)
+	_, compact, err := render(small, thumb, "image/jpeg", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkJPEGSize(t, compact, 200, 400)
 	for _, tc := range []struct {
 		src     []byte
 		size    int
 		enabled bool
-	}{{input, thumb, false}, {input, screen, true}, {small, thumb, true}} {
+	}{{input, thumb, false}, {input, screen, true}} {
 		if _, extra, e := render(tc.src, tc.size, "image/jpeg", tc.enabled); e != nil || extra != nil {
 			t.Fatal("unexpected frame", e)
 		}

@@ -313,7 +313,7 @@ func TestThumbnailWorker(t *testing.T) {
 		case r.Method == "GET" && r.URL.Path == "/v1/thumbnails" && r.URL.Query().Get("after") == "7":
 			body = `[{"id":9,"key":"key"}]`
 		case r.Method == "GET" && r.URL.Path == "/v1/thumbnails" && r.URL.Query().Get("wait") == "1":
-			if r.URL.Query().Get("frames") != "1" {
+			if r.URL.Query().Get("frames") != "1" || r.URL.Query().Get("originals") != "1" {
 				t.Fatal("missing frame capability")
 			}
 			if deadline, ok := r.Context().Deadline(); !ok || time.Until(deadline) <= time.Minute {

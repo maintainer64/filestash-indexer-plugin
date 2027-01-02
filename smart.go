@@ -47,6 +47,7 @@ func (s smartConfig) active(m string) bool {
 }
 
 type smartState struct {
+	faceIndex           faceIndex
 	frames              []analysisFrame
 	current             atomic.Pointer[smartConfig]
 	mu                  sync.Mutex
@@ -116,7 +117,7 @@ func (c *catalog) initSmart() error {
 	return c.setSmartSettings(cfg)
 }
 
-var smartVersions = map[string]string{"description": "multilingual-b32-u8-1", "faces": "yunet23-auraface1-1", "similar": "phash-1"}
+var smartVersions = map[string]string{"description": "siglip2-b16-224-8bit-1", "faces": "buffalo-l-scrfd-r50-1", "similar": "phash-1"}
 
 func (c *catalog) setSmartSettings(cfg smartConfig) error {
 	if !cfg.valid() {
@@ -134,6 +135,14 @@ func (c *catalog) setSmartSettings(cfg smartConfig) error {
 	if err != nil {
 		return err
 	}
+	// AuraFace and Buffalo both output 512 floats, but in unrelated spaces.
+	// Preserve old labels and boxes while excluding pre-upgrade exemplars from
+	// all nearest-neighbor and merge comparisons. A new catalog has no rows.
+	if _, err = tx.Exec(`UPDATE smart_faces SET vector=CAST(x'41555241' || vector AS BLOB)
+ WHERE length(vector)=2048 AND EXISTS(
+ SELECT 1 FROM smart_modules WHERE module='faces' AND version LIKE 'yunet%auraface%')`); err != nil {
+		return err
+	}
 	for m, ver := range smartVersions {
 		_, err = tx.Exec(`INSERT INTO smart_modules VALUES(?,?,?) ON CONFLICT(module) DO UPDATE SET version=excluded.version,active=excluded.active WHERE version<>excluded.version OR active<>excluded.active`, m, ver, cfg.active(m))
 		if err != nil {
@@ -142,9 +151,19 @@ func (c *catalog) setSmartSettings(cfg smartConfig) error {
 		if cfg.active(m) {
 			// In manual mode only resume work the owner already queued.
 			// A stale pending job cannot commit a result under the new version.
-			if _, err = tx.Exec("UPDATE smart_jobs SET state='pending',version=? WHERE module=? AND version<>? AND (NOT ? OR state='pending')", ver, m, ver, cfg.ManualOnly); err != nil {
+			if _, err = tx.Exec(`UPDATE smart_jobs SET state=CASE
+ WHEN ? AND module IN ('description','faces') AND state<>'pending' THEN 'missing'
+ ELSE 'pending' END,version=? WHERE module=? AND version<>? AND (NOT ? OR state='pending')`, cfg.HighResolution, ver, m, ver, cfg.ManualOnly); err != nil {
 				return err
 			}
+		}
+	}
+	if cfg.HighResolution {
+		// A previous cache-only job is not permission to read an original.
+		_, err = tx.Exec(`UPDATE smart_jobs SET state='missing' WHERE module IN ('faces','description') AND state='pending'
+ AND NOT EXISTS(SELECT 1 FROM smart_originals o WHERE o.thumb=smart_jobs.thumb AND o.state IN ('waiting','received'))`)
+		if err != nil {
+			return err
 		}
 	}
 	if err = tx.Commit(); err == nil {
@@ -227,7 +246,7 @@ func (c *catalog) smartAdmin(w http.ResponseWriter, r *http.Request) {
 		case "sample_originals", "backfill_originals":
 			err = c.queueOriginals(ctx, in.Action == "sample_originals")
 		case "cancel_originals":
-			_, err = c.db.ExecContext(ctx, "DELETE FROM smart_originals WHERE state='waiting'")
+			err = c.cancelOriginals(ctx)
 			wake(c.notice)
 		case "sample":
 			err = c.smartSample(ctx)
@@ -237,7 +256,7 @@ func (c *catalog) smartAdmin(w http.ResponseWriter, r *http.Request) {
 			c.smart.mu.Lock()
 			c.smart.failure = ""
 			c.smart.mu.Unlock()
-			_, err = c.db.ExecContext(ctx, "UPDATE smart_jobs SET state='pending' WHERE state IN ('missing','failed') AND module IN(SELECT module FROM smart_modules WHERE active=1)")
+			err = c.retryAnalysis(ctx)
 		case "install":
 			err = c.installSmart(in.Module)
 		default:
@@ -288,6 +307,7 @@ func (c *catalog) smartWorker(ctx context.Context) {
 		}
 		if !last.IsZero() && time.Since(last) >= time.Duration(cfg.IdleMinutes)*time.Minute {
 			engine.close()
+			c.smart.faceIndex = faceIndex{}
 			last = time.Time{}
 		}
 		var delay time.Duration
@@ -295,6 +315,7 @@ func (c *catalog) smartWorker(ctx context.Context) {
 		case cfg.Paused || !(cfg.Faces || cfg.Description || cfg.Similar):
 			previous, embedding = "", nil
 			engine.close()
+			c.smart.faceIndex = faceIndex{}
 			last = time.Time{}
 		case time.Now().Before(throttle):
 			delay = max(time.Millisecond, time.Until(throttle))
@@ -331,7 +352,7 @@ func (c *catalog) smartWorker(ctx context.Context) {
 			if req.text != previous || len(embedding) == 0 {
 				v, err := engine.encodeSearchText(req.text)
 				last = time.Now()
-				if err != nil || len(v) != 512 {
+				if err != nil || len(v) != textOutputSize {
 					c.smart.mu.Lock()
 					c.smart.failure = "description: text encoder failed"
 					c.smart.mu.Unlock()
@@ -347,15 +368,26 @@ func (c *catalog) smartWorker(ctx context.Context) {
 	}
 }
 
-func (c *catalog) nextSmart(ctx context.Context, e *smartEngine) (bool, error) {
+func (c *catalog) nextSmart(ctx context.Context, e *smartEngine) (worked bool, runErr error) {
 	var key string
 	var modules []string
 	ready := smartReady(c.smartDir)
 	frame := c.popFrame()
 	key = frame.key
+	// Keep a recovery path until all requested original-only modules have
+	// recorded a terminal state. A cancelled process recovers at startup.
+	unsettled := frame.key != ""
+	if unsettled {
+		defer func() {
+			if unsettled && ctx.Err() == nil {
+				c.recoverOriginal(ctx, frame.key, runErr)
+			}
+		}()
+	}
 	if key == "" {
 		for m, ok := range ready {
-			if !ok || !c.smartSettings().active(m) {
+			cfg := c.smartSettings()
+			if !ok || !cfg.active(m) || (cfg.HighResolution && m != "similar") {
 				continue
 			}
 			var candidate string
@@ -375,14 +407,18 @@ func (c *catalog) nextSmart(ctx context.Context, e *smartEngine) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	unavailable := false
 	for rows.Next() {
 		var m string
 		if err = rows.Scan(&m); err != nil {
 			rows.Close()
 			return false, err
 		}
-		if ready[m] && c.smartSettings().active(m) {
+		cfg := c.smartSettings()
+		if ready[m] && cfg.active(m) && (frame.key != "" || !cfg.HighResolution || m == "similar") {
 			modules = append(modules, m)
+		} else if m != "similar" {
+			unavailable = true
 		}
 	}
 	err = rows.Err()
@@ -393,16 +429,17 @@ func (c *catalog) nextSmart(ctx context.Context, e *smartEngine) (bool, error) {
 	if len(modules) == 0 {
 		return true, nil
 	}
-	// A producer may have committed the job between our empty RAM poll
-	// and the database lookup. Claim its frame before falling back to cache.
-	if frame.key == "" {
-		frame = c.takeFrame(key)
-	}
 	pic, thumb := c.analysisInputs(key, frame.data, modules)
 	for _, m := range modules {
 		cfg := c.smartSettings()
-		if cfg.Paused || !cfg.active(m) || ctx.Err() != nil {
-			break
+		if cfg.Paused || ctx.Err() != nil {
+			return true, nil
+		}
+		if !cfg.active(m) || (cfg.HighResolution && m != "similar" && frame.key == "") {
+			if m != "similar" {
+				unavailable = true
+			}
+			continue
 		}
 		state := "done"
 		var out smartResult
@@ -422,6 +459,7 @@ func (c *catalog) nextSmart(ctx context.Context, e *smartEngine) (bool, error) {
 			return false, err
 		}
 	}
+	unsettled = unsettled && unavailable
 	return true, nil
 }
 
@@ -443,12 +481,12 @@ func (c *catalog) storeSmart(ctx context.Context, key, m, state string, r smartR
 	if state == "done" {
 		switch m {
 		case "faces":
-			err = storeFaces(ctx, tx, key, r.faces)
+			err = c.smart.faceIndex.store(ctx, tx, key, r.faces)
 			if err == nil {
 				err = storeFaceBoxes(ctx, tx, key, r.boxes)
 			}
 		case "description":
-			if len(r.vector) != 512 {
+			if len(r.vector) != textOutputSize {
 				return errors.New("invalid image vector")
 			}
 			_, err = tx.ExecContext(ctx, "INSERT OR REPLACE INTO search_vectors VALUES(?,?)", key, packVector(r.vector))
@@ -515,7 +553,7 @@ func (c *catalog) smartSample(ctx context.Context) error {
  AND EXISTS(SELECT 1 FROM previews WHERE key=files.thumb AND state='ready')
  ORDER BY thumb LIMIT 500)
  INSERT INTO smart_jobs(thumb,module,version,state)
- SELECT thumb,module,version,'pending' FROM sample CROSS JOIN smart_modules WHERE active=1
+ SELECT thumb,module,version,'pending' FROM sample CROSS JOIN smart_modules WHERE active=1`+cacheAnalysisOnly+`
  ON CONFLICT(thumb,module) DO UPDATE SET state='pending',version=excluded.version
  WHERE smart_jobs.state='missing' OR smart_jobs.version<>excluded.version`)
 	return err
@@ -556,7 +594,7 @@ func (c *catalog) smartBackfill(ctx context.Context) error {
  SELECT key FROM previews WHERE state='ready' UNION SELECT value FROM json_each(?) WHERE type='text')
  INSERT INTO smart_jobs(thumb,module,version,state)
  SELECT key,module,version,'pending' FROM available CROSS JOIN smart_modules
- WHERE active=1 AND EXISTS(SELECT 1 FROM files WHERE thumb<>'' AND thumb=key AND kind='photo')
+ WHERE active=1`+cacheAnalysisOnly+` AND EXISTS(SELECT 1 FROM files WHERE thumb<>'' AND thumb=key AND kind='photo')
  ON CONFLICT(thumb,module) DO UPDATE SET state='pending',version=excluded.version WHERE smart_jobs.state='missing' OR smart_jobs.version<>excluded.version`, string(raw))
 	return err
 }

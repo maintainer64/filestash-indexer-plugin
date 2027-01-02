@@ -44,11 +44,19 @@ func (c *catalog) initPeople() error {
 	return c.initFaceProfiles()
 }
 
-// Conservative starting values for unit AuraFace vectors. Ambiguous matches
-// become separate unnamed groups that the owner can merge explicitly.
+// Similarity is 1 - cosine distance on L2-normalized feature vectors.
+// Immich's buffalo_l default maximum distance is 0.5. Keep the old limit
+// for the optional AuraFace model; the two vector spaces must stay separate.
+func faceThreshold() float64 {
+	if strings.HasPrefix(smartVersions["faces"], "buffalo") {
+		return .5
+	}
+	return .47
+}
+
 const (
-	legacyFaceBytes  = 128 * 4 // SFace vectors belong to a separate embedding space
-	faceScore        = 0.47
+	legacyFaceBytes  = 128 * 4   // SFace
+	legacyAuraBytes  = 4 + 512*4 // tagged AuraFace vectors
 	faceMargin       = 0.04
 	sameCaptureScore = 0.86
 )
@@ -58,6 +66,7 @@ type faceMatch struct {
 	first, second float64
 	indirect      bool
 	profile       faceReferences
+	near          []faceNeighbor
 }
 
 func (m *faceMatch) observe(id int64, value float64) {
@@ -72,7 +81,12 @@ func (m faceMatch) accepted(limit float64) bool {
 	return m.id > 0 && m.first >= limit && m.first-m.second >= faceMargin
 }
 
+// Single-shot users (pilot, tests) never share a cache across databases.
 func storeFaces(ctx context.Context, tx *sql.Tx, key string, faces [][]float32) error {
+	return new(faceIndex).store(ctx, tx, key, faces)
+}
+
+func (index *faceIndex) store(ctx context.Context, tx *sql.Tx, key string, faces [][]float32) error {
 	for _, v := range faces {
 		if len(v) != faceDimensions || !(math.Abs(dotVector(v, v)-1) < 0.001) {
 			return errors.New("invalid face embedding")
@@ -96,8 +110,8 @@ func storeFaces(ctx context.Context, tx *sql.Tx, key string, faces [][]float32) 
 			return err
 		}
 		oldCount++
-		if len(raw) == legacyFaceBytes {
-			// We cannot prove a correspondence between SFace and AuraFace.
+		if len(raw) == legacyFaceBytes || len(raw) == legacyAuraBytes {
+			// We cannot prove a correspondence across embedding models.
 			// Preserve the entire previous capture, including manually split,
 			// named and hidden identities, even if no face is detected now.
 			return nil
@@ -129,7 +143,8 @@ func storeFaces(ctx context.Context, tx *sql.Tx, key string, faces [][]float32) 
 		return err
 	}
 	matches := make([]faceMatch, len(faces))
-	if err = matchFaceGroups(ctx, tx, key, faces, matches); err != nil {
+	limit := faceThreshold()
+	if err = index.match(ctx, tx, key, faces, matches, limit); err != nil {
 		return err
 	}
 	// Preserve a manual split, name or ignore on re-analysis even when the
@@ -143,7 +158,7 @@ func storeFaces(ctx context.Context, tx *sql.Tx, key string, faces [][]float32) 
 			matches[i] = old
 		}
 		m := matches[i]
-		if j, ok := winners[m.id]; m.accepted(faceScore) && (!ok || matches[j].first < m.first) {
+		if j, ok := winners[m.id]; m.accepted(limit) && (!ok || matches[j].first < m.first) {
 			winners[m.id] = i
 		}
 	}
@@ -183,16 +198,27 @@ func storeFaces(ctx context.Context, tx *sql.Tx, key string, faces [][]float32) 
 			return err
 		}
 	}
-	_, err = tx.ExecContext(ctx, "DELETE FROM smart_faces WHERE thumb=? AND n<0", key)
-	return err
+	if _, err = tx.ExecContext(ctx, "DELETE FROM smart_faces WHERE thumb=? AND n<0", key); err != nil || oldCount > 0 {
+		return err
+	}
+	// All detections on this capture are now known. Check overlap against
+	// the complete set before revisiting older automatic assignments.
+	for i, m := range matches {
+		if j, ok := winners[m.id]; ok && i == j && !m.indirect {
+			if err := m.reconcile(ctx, tx, faces[i], limit); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // The boxes are paired by detection index in the same transaction as the
 // embeddings. Never publish partial or out-of-frame coordinates.
 func storeFaceBoxes(ctx context.Context, tx *sql.Tx, key string, boxes [][4]float64) error {
 	var count, legacy int
-	if err := tx.QueryRowContext(ctx, `SELECT count(*),count(*) FILTER(WHERE length(vector)=?)
-        FROM smart_faces WHERE thumb=?`, legacyFaceBytes, key).Scan(&count, &legacy); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT count(*),count(*) FILTER(WHERE length(vector) IN (?,?))
+        FROM smart_faces WHERE thumb=?`, legacyFaceBytes, legacyAuraBytes, key).Scan(&count, &legacy); err != nil {
 		return err
 	}
 	// Detection order may differ between model generations.
@@ -244,6 +270,7 @@ func (c *catalog) editPerson(ctx context.Context, change personChange) error {
 	if err = requireVisible(change.ID); err != nil {
 		return err
 	}
+	pin := change.ID
 	switch change.Action {
 	case "rename":
 		if change.Name == nil || !utf8.ValidString(*change.Name) || utf8.RuneCountInString(*change.Name) > 64 || strings.IndexFunc(*change.Name, unicode.IsControl) >= 0 {
@@ -262,6 +289,7 @@ func (c *catalog) editPerson(ctx context.Context, change personChange) error {
 		if len(sources) < 1 || len(sources) > 50 || target <= 0 || target > 1<<53-1 {
 			return badQuery
 		}
+		pin = target
 		if err = requireVisible(target); err != nil {
 			return err
 		}
@@ -336,6 +364,9 @@ func (c *catalog) editPerson(ctx context.Context, change personChange) error {
 		if _, err = tx.ExecContext(ctx, "UPDATE smart_faces SET person=? WHERE person=? AND thumb=?", id, change.ID, key); err != nil {
 			return err
 		}
+		if _, err = tx.ExecContext(ctx, "INSERT OR IGNORE INTO smart_pinned(person) VALUES(?)", id); err != nil {
+			return err
+		}
 		_, err = tx.ExecContext(ctx, "UPDATE smart_covers SET person=? WHERE person=? AND thumb=?", id, change.ID, key)
 		if err == nil {
 			err = refreshFaceProfiles(ctx, tx)
@@ -344,6 +375,10 @@ func (c *catalog) editPerson(ctx context.Context, change personChange) error {
 		return badQuery
 	}
 	if err != nil {
+		return err
+	}
+	// Never dissolve an explicitly edited identity on an automatic pass.
+	if _, err = tx.ExecContext(ctx, "INSERT OR IGNORE INTO smart_pinned(person) VALUES(?)", pin); err != nil {
 		return err
 	}
 	return tx.Commit()

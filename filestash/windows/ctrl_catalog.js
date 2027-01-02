@@ -9,8 +9,8 @@ const smartModules = [
     ["exif", "Дата съёмки и камера", "EXIF"],
     ["places", "GPS и ближайший город", "GeoNames"],
     ["similar", "Похожие фотографии", "pHash"],
-    ["faces", "Группировка лиц", "YuNet + AuraFace · 261 MB"],
-    ["description", "Поиск по описанию", "Multilingual CLIP · 227 MB"],
+    ["faces", "Группировка лиц", "Buffalo L · 191 MB"],
+    ["description", "Поиск по описанию", "SigLIP 2 Base · 382 MB"],
 ];
 const smartPermissions = [
     ["faces", "Люди и группы лиц"],
@@ -29,6 +29,7 @@ const smartForm = `
                 <small>Люди и координаты видны пользователям с доступом к фотографиям.</small>
                 <small>Модели скачиваются отдельно. Вместе с первой устанавливается ONNX Runtime.</small>
                 <small>Введите описание в общей строке поиска. Выбор человека в сведениях о снимке покажет фотографии с ним.</small>
+                <small>Веса Buffalo L предназначены только для некоммерческих исследований или использования по отдельной лицензии. <a href="https://github.com/deepinsight/insightface/blob/master/model_zoo/README.md" target="_blank" rel="noopener noreferrer">InsightFace</a></small>
                 <small hidden data-cache-warning>Для анализа миниатюр запустите индексатор с <code>--smart-cache</code> или <code>--mcp-cache</code>.</small>
                 <small hidden data-inference-warning>Для группировки лиц и поиска по описанию нужен индексатор Windows x64.</small>
                 ${smartModules.map(([key, title, model]) => `
@@ -52,7 +53,7 @@ const smartForm = `
                 <div class="operation" data-frame-option hidden>
                     <div>
                         ${checkbox("high_resolution", "Использовать крупные кадры для лиц и поиска по описанию")}
-                        <small>При создании миниатюры Filestash для Windows из того же снимка готовит кадр до 1600 пикселей. В ручном режиме автоматический анализ выключен. Чтение архива запускается отдельно.</small>
+                        <small>Filestash для Windows читает оригинал нового или изменённого снимка и готовит кадр до 1600 пикселей даже при наличии миниатюры. В ручном режиме автоматический анализ выключен. Чтение архива запускается отдельно.</small>
                     </div>
                 </div>
                 <button class="emphasis" type="submit">Сохранить</button>
@@ -62,7 +63,7 @@ const smartForm = `
             <legend>Очередь</legend>
             <small data-smart-error></small>
             <small data-awaiting></small>
-            <small>Эти действия используют сохранённые настройки и только готовые миниатюры из кэша. Обработанные фото пропускаются.</small>
+            <small>В режиме крупных кадров обработка кэша доступна только для pHash. Повтор ошибок может снова прочитать оригиналы.</small>
             <button class="light" data-job="sample">Проба на 500 фото</button>
             <button class="light" data-job="backfill">Обработать кэш</button>
             <button class="light" data-job="retry">Повторить пропуски и ошибки</button>
@@ -70,7 +71,7 @@ const smartForm = `
         </fieldset>
         <fieldset data-originals hidden disabled>
             <legend>Оригиналы из архива</legend>
-            <small>Эти действия читают необработанные фотографии с диска даже в ручном режиме. Полученные кадры попадают в очередь анализа выше. Если кадр недоступен, индексатор попробует взять миниатюру из кэша.</small>
+            <small>Эти действия читают необработанные фотографии с диска даже в ручном режиме. Полученные кадры попадают в очередь анализа выше. При ошибке оригинала анализ можно повторить. Для лиц и описаний миниатюры с SSD в этом режиме не используются.</small>
             <small data-originals-counts aria-live="polite"></small>
             <small data-originals-hint></small>
             <button class="light" data-job="sample_originals">Проба до 500 оригиналов</button>
@@ -326,13 +327,13 @@ export default AdminHOC(async function(render) {
             "Всего " + originals.total,
             "Ожидают кадра " + originals.waiting,
             "Получено кадров " + originals.received,
-            "Переход к кэшу " + originals.fallback,
+            "Нет кадра из оригинала " + originals.fallback,
         ].join(" · ");
         get("[data-originals-hint]").textContent = config.paused ? "Для чтения оригиналов возобновите анализ." :
             !available ? "Включите крупные кадры и установите выбранные модели лиц или поиска по описанию. Сохраните настройки." : "";
         for (const button of box.querySelectorAll("[data-job]")) {
             button.disabled = button.dataset.job === "cancel_originals" ?
-                !originals.waiting : Boolean(!available || config.paused || originals.waiting);
+                !originals.waiting : Boolean(!available || config.paused || (button.dataset.job === "sample_originals" && originals.waiting));
         }
     }
     function hidePlaces() {
@@ -371,7 +372,10 @@ export default AdminHOC(async function(render) {
         get("[data-cache-warning]").hidden = data.cache !== false;
         get("[data-inference-warning]").hidden = data.inference !== false;
         get("[data-smart-error]").textContent = data.error || "";
-        get('[data-job="retry"]').disabled = !(data.failed || data.missing);
+        get('[data-job="retry"]').disabled = !(data.failed || data.missing || data.originals?.fallback);
+        for (const button of page.querySelectorAll('[data-job="sample"],[data-job="backfill"]')) {
+            button.disabled = config.high_resolution && !config.similar;
+        }
         showOriginals(data);
         for (const button of analysis.querySelectorAll("[data-install]")) {
             const key = button.dataset.install;
@@ -422,7 +426,7 @@ export default AdminHOC(async function(render) {
         };
         for (const button of analysis.querySelectorAll("[data-install]")) button.onclick = () => smartRun(async () => {
             const module = button.dataset.install;
-            if (!confirm("Скачать выбранный компонент на сервер?")) return;
+            if (!confirm(module === "faces" ? "Скачать Buffalo L для некоммерческого исследования или по отдельной лицензии?" : "Скачать выбранный компонент на сервер?")) return;
             showSmart(await api("smart", {action:"install", module}));
         });
         for (const button of page.querySelectorAll("[data-job]")) button.onclick = () => smartRun(async () => {

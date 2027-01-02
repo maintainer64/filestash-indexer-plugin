@@ -250,7 +250,7 @@ func TestSmartRuntime(t *testing.T) {
 	}
 	var length int
 	must(t, c.db.QueryRow("SELECT length(vector) FROM search_vectors").Scan(&length))
-	if length != 512*4 {
+	if length != textOutputSize*4 {
 		t.Fatal(length)
 	}
 	engine.close()

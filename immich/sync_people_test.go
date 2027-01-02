@@ -178,7 +178,7 @@ func TestSyncPeoplePreferences(t *testing.T) {
 		events := photoStream(t, &state, assets, idx, request, kinds...)
 		prefs := events[2].Data.(map[string]any)
 		flags := prefs["value"].(map[string]any)["people"].(map[string]any)
-		if prefs["userId"] != syncViewer.ID || prefs["key"] != "preferences" || flags["enabled"] != enabled || flags["minimumFaces"] != 3.0 {
+		if prefs["userId"] != syncViewer.ID || prefs["key"] != "preferences" || flags["enabled"] != enabled || flags["minimumFaces"] != 1.0 {
 			t.Fatal("wrong mobile preferences", prefs)
 		}
 		syncConfirm(t, &state, events[:2]...)

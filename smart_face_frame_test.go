@@ -28,7 +28,7 @@ func TestFrameFaceGeometry(t *testing.T) {
 	}
 	frame.rgb = make([][3]float32, frame.w*frame.h)
 	frame.rgb[560*frame.w+560] = [3]float32{255, 0, 0}
-	input := auraFaceInput(frame, large)
+	input := buffaloFaceInput(frame, large)
 	if input.pixels[56*112+56] < .99 {
 		t.Fatal("lost the source pixel at the center of the aligned crop")
 	}

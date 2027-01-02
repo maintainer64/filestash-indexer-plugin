@@ -79,7 +79,7 @@ type warmItem struct {
 	path, mime, expected string
 	generation           uint64
 	size, modified       int64
-	frameID              int64 // positive only for an explicit original-quality sample
+	frameID              int64 // positive for original analysis independent of SSD capacity
 	video                bool
 }
 
@@ -256,7 +256,7 @@ func (w *warmer) process(job files.ThumbnailJob, generation uint64) (string, err
 	if !job.FrameOnly && w.store.has(job.Key) {
 		return "ready", nil
 	}
-	if !w.store.roomForWarm() || !diskAvailable(w.store.dir.Name()) {
+	if !job.FrameOnly && (!w.store.roomForWarm() || !diskAvailable(w.store.dir.Name())) {
 		return "", nil
 	}
 	// Return to the queue even during extended browsing to receive changes
@@ -338,7 +338,7 @@ func (w *warmer) ensure(root *os.Root, item warmItem) (string, bool, bool) {
 	if item.frameID == 0 && cached {
 		return name, false, false
 	}
-	if item.generation != w.store.generation.Load() || !w.store.roomForWarm() {
+	if item.generation != w.store.generation.Load() || (item.frameID == 0 && !w.store.roomForWarm()) {
 		return "", false, false
 	}
 	var data, source, frame []byte
@@ -356,9 +356,13 @@ func (w *warmer) ensure(root *os.Root, item warmItem) (string, bool, bool) {
 		}
 		data, frame, err = render(source, thumb, item.mime, item.frameID > 0 || w.store.frames.Load())
 	}
-	// Even on a sample with an existing cache entry, remember rechecks
-	// the handle's identity after the decode and leaves the entry intact.
-	if err != nil || !w.store.remember(f, item.mime, name, data, true) {
+	// Revalidate the same open handle after decoding. An original read can
+	// deliver EXIF and a frame at the SSD budget while skipping the write.
+	if err != nil || item.generation != w.store.generation.Load() || identity(f, item.mime) != name {
+		return "", false, false
+	}
+	stored := cached || (w.store.roomForWarm() && w.store.put(name, data, true))
+	if !stored && item.frameID == 0 {
 		return "", false, false
 	}
 	var sent bool
@@ -366,7 +370,7 @@ func (w *warmer) ensure(root *os.Root, item warmItem) (string, bool, bool) {
 		w.store.queueExif(name, item.mime, source)
 		sent = w.store.offerFrame(context.Background(), name, item.frameID, frame, 750*time.Millisecond)
 	}
-	return name, !cached, sent
+	return name, stored && !cached, sent
 }
 
 func (c *thumbStore) setExif(batch files.ThumbnailBatch) {
@@ -387,9 +391,8 @@ type frameSender interface {
 }
 
 // The image decoder slot serializes calls to this dedicated client. Submit
-// only after remember verified the source version and before the ordinary
-// receipt can start inference. A full or offline indexer still gets its
-// receipt and can use the 400 px thumbnail without reopening the original.
+// only after verifying the source version. A missing handoff leaves the
+// original job pending. An explicit frame failure is reported separately.
 func (c *thumbStore) offerFrame(parent context.Context, name string, job int64, frame []byte, timeout time.Duration) bool {
 	// Manual samples explicitly request a frame even with automatic work off.
 	if (job == 0 && !c.frames.Load()) || c.frameClient == nil || len(frame) == 0 {
@@ -405,7 +408,7 @@ func (c *thumbStore) offerFrame(parent context.Context, name string, job int64, 
 	return true
 }
 
-// Extract only after the cache has accepted this exact version, while the
+// Extract only after verifying this exact source version, while the
 // decoder still owns its source bytes. Never queue source buffers or paths.
 func (c *thumbStore) queueExif(name, mime string, data []byte) {
 	mode := c.metadata.Load()

@@ -438,6 +438,9 @@ func (c *CatalogClient) Work(ctx context.Context, removeOnly, wait bool) (Thumbn
 	q := url.Values{"frames": {"1"}}
 	if wait {
 		q.Set("wait", "1")
+		// At the SSD warm limit this version can still submit a frame
+		// directly from the original without persisting a thumbnail.
+		q.Set("originals", "1")
 	}
 	if removeOnly {
 		q.Set("remove", "1")

@@ -165,7 +165,7 @@ func TestDescriptionRuntime(t *testing.T) {
 	defer cancel()
 	text := "люди на берегу вечером"
 	v := c.textEmbedding(ctx, text)
-	if len(v) != 2048 {
+	if len(v) != textOutputSize*4 {
 		t.Fatal("no vector")
 	}
 	_, err = c.db.Exec("INSERT INTO search_vectors SELECT thumb,? FROM files WHERE path LIKE '%/a.jpg' OR path LIKE '%hidden%'", v)
@@ -228,7 +228,7 @@ func TestPeopleView(t *testing.T) {
 
 func TestScoreRuntimeIndependent(t *testing.T) {
 	c, _ := smartSearchFixture(t)
-	a, b := make([]float32, 512), make([]float32, 512)
+	a, b := make([]float32, textOutputSize), make([]float32, textOutputSize)
 	a[0] = 1
 	b[1] = 1
 	var equal, orthogonal float64

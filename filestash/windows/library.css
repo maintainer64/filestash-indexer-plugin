@@ -175,10 +175,6 @@
     color:inherit;font:inherit;white-space:normal;text-transform:none;cursor:pointer;
     padding:8px 12px;border:none;border-radius:5px;background:var(--border);
 }
-.library [data-people-shelf] .people-extra {
-    max-width:100%;margin:4px 0 10px;padding-inline:10px;background:transparent;text-decoration:underline;
-    text-underline-offset:3px;text-decoration-color:var(--light);
-}
 .library .people-panel .people-order {margin:0 0 5px}
 .library .people-panel .people-order[aria-pressed="true"] {background:var(--color);color:var(--bg-color)}
 .library .people-panel button:hover {filter:brightness(.93)}

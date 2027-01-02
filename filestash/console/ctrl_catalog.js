@@ -12,8 +12,8 @@ const smartModules = [
     ["exif", tr("Capture time and camera", "Дата съёмки и камера"), "EXIF"],
     ["places", tr("GPS and nearest town", "GPS и ближайший город"), "GeoNames"],
     ["similar", tr("Similar photos", "Похожие фотографии"), "pHash"],
-    ["faces", tr("People", "Группировка лиц"), "YuNet + AuraFace · 261 MB"],
-    ["description", tr("Search by description", "Поиск по описанию"), "Multilingual CLIP · 227 MB"],
+    ["faces", tr("People", "Группировка лиц"), "Buffalo L · 191 MB"],
+    ["description", tr("Search by description", "Поиск по описанию"), "SigLIP 2 Base · 382 MB"],
 ];
 const smartPermissions = [
     ["faces", tr("People and face groups", "Люди и группы лиц")],
@@ -32,6 +32,7 @@ const smartForm = `
                 <small>${tr("People and coordinates are visible to users with access to the photos.", "Люди и координаты видны пользователям с доступом к фотографиям.")}</small>
                 <small>${tr("Download models separately. The first one also installs ONNX Runtime.", "Модели скачиваются отдельно. Вместе с первой устанавливается ONNX Runtime.")}</small>
                 <small>${tr("Enter a description in the search bar. Select a person in photo details to see other photos of them.", "Введите описание в общей строке поиска. Выбор человека в сведениях о снимке покажет фотографии с ним.")}</small>
+                <small>${tr("The pretrained Buffalo L weights require non-commercial research use or a separate license.", "Веса Buffalo L предназначены только для некоммерческих исследований или использования по отдельной лицензии.")} <a href="https://github.com/deepinsight/insightface/blob/master/model_zoo/README.md" target="_blank" rel="noopener noreferrer">InsightFace</a></small>
                 <small hidden data-cache-warning>${tr("To analyze thumbnails, start the indexer with", "Для анализа миниатюр запустите индексатор с")} <code>--smart-cache</code> ${tr("or", "или")} <code>--mcp-cache</code>.</small>
                 <small hidden data-inference-warning>${tr("Face grouping and search by description require a Windows x64 indexer.", "Для группировки лиц и поиска по описанию нужен индексатор Windows x64.")}</small>
                 ${smartModules.map(([key, title, model]) => `
@@ -55,7 +56,7 @@ const smartForm = `
                 <div class="operation" data-frame-option hidden>
                     <div>
                         ${checkbox("high_resolution", tr("Use larger frames for people and search by description", "Использовать крупные кадры для лиц и поиска по описанию"))}
-                        <small>${tr("Filestash for Windows uses the same read for a new preview and a frame up to 1600 px. Manual mode skips automatic analysis. Existing photos require a separate request.", "При создании миниатюры Filestash для Windows из того же снимка готовит кадр до 1600 пикселей. В ручном режиме автоматический анализ выключен. Чтение архива запускается отдельно.")}</small>
+                        <small>${tr("Filestash for Windows uses the same read for a new preview and a frame up to 1600 px. Manual mode skips automatic analysis. Existing photos require a separate request.", "Filestash для Windows читает оригинал нового или изменённого снимка и готовит кадр до 1600 пикселей даже при наличии миниатюры. В ручном режиме автоматический анализ выключен. Чтение архива запускается отдельно.")}</small>
                     </div>
                 </div>
                 <button class="emphasis" type="submit">${tr("Save", "Сохранить")}</button>
@@ -65,7 +66,7 @@ const smartForm = `
             <legend>${tr("Queue", "Очередь")}</legend>
             <small data-smart-error></small>
             <small data-awaiting></small>
-            <small>${tr("These actions use saved settings and cached thumbnails only. They skip completed work.", "Эти действия используют сохранённые настройки и только готовые миниатюры из кэша. Обработанные фото пропускаются.")}</small>
+            <small>${tr("With original frames enabled, cached tasks only calculate pHash. Retry can read originals.", "В режиме крупных кадров обработка кэша доступна только для pHash. Повтор ошибок может снова прочитать оригиналы.")}</small>
             <button class="light" data-job="sample">${tr("Sample up to 500 photos", "Проба на 500 фото")}</button>
             <button class="light" data-job="backfill">${tr("Analyze cached thumbnails", "Обработать кэш")}</button>
             <button class="light" data-job="retry">${tr("Retry missing and failed items", "Повторить пропуски и ошибки")}</button>
@@ -73,7 +74,7 @@ const smartForm = `
         </fieldset>
         <fieldset data-originals hidden disabled>
             <legend>${tr("Archive originals", "Оригиналы из архива")}</legend>
-            <small>${tr("These actions read unprocessed photos from disk even in manual mode. Frames go into the analysis queue above. If a frame is unavailable, the indexer tries the cached thumbnail.", "Эти действия читают необработанные фотографии с диска даже в ручном режиме. Полученные кадры попадают в очередь анализа выше. Если кадр недоступен, индексатор попробует взять миниатюру из кэша.")}</small>
+            <small>${tr("These actions read unprocessed photos from disk even in manual mode. Frames go into the analysis queue above. Failed originals can be retried. People and descriptions never fall back to thumbnails in this mode.", "Эти действия читают необработанные фотографии с диска даже в ручном режиме. Полученные кадры попадают в очередь анализа выше. При ошибке оригинала анализ можно повторить. Для лиц и описаний миниатюры с SSD в этом режиме не используются.")}</small>
             <small data-originals-counts aria-live="polite"></small>
             <small data-originals-hint></small>
             <button class="light" data-job="sample_originals">${tr("Sample up to 500 originals", "Проба до 500 оригиналов")}</button>
@@ -276,13 +277,13 @@ export default AdminHOC(async function(render) {
             tr("Total ", "Всего ") + originals.total,
             tr("Awaiting frames ", "Ожидают кадра ") + originals.waiting,
             tr("Received ", "Получено кадров ") + originals.received,
-            tr("Fallback to cache ", "Переход к кэшу ") + originals.fallback,
+            tr("Original unavailable ", "Нет кадра из оригинала ") + originals.fallback,
         ].join(" · ");
         get("[data-originals-hint]").textContent = config.paused ? tr("Resume analysis to read originals.", "Для чтения оригиналов возобновите анализ.") :
             !available ? tr("Enable larger frames and install the selected people or description models. Save settings first.", "Включите крупные кадры и установите выбранные модели лиц или поиска по описанию. Сохраните настройки.") : "";
         for (const button of box.querySelectorAll("[data-job]")) {
             button.disabled = button.dataset.job === "cancel_originals" ?
-                !originals.waiting : Boolean(!available || config.paused || originals.waiting);
+                !originals.waiting : Boolean(!available || config.paused || (button.dataset.job === "sample_originals" && originals.waiting));
         }
     }
     function hidePlaces() {
@@ -321,7 +322,10 @@ export default AdminHOC(async function(render) {
         get("[data-cache-warning]").hidden = data.cache !== false;
         get("[data-inference-warning]").hidden = data.inference !== false;
         get("[data-smart-error]").textContent = data.error || "";
-        get('[data-job="retry"]').disabled = !(data.failed || data.missing);
+        get('[data-job="retry"]').disabled = !(data.failed || data.missing || data.originals?.fallback);
+        for (const button of page.querySelectorAll('[data-job="sample"],[data-job="backfill"]')) {
+            button.disabled = config.high_resolution && !config.similar;
+        }
         showOriginals(data);
         for (const button of analysis.querySelectorAll("[data-install]")) {
             const key = button.dataset.install;
@@ -372,7 +376,7 @@ export default AdminHOC(async function(render) {
         };
         for (const button of analysis.querySelectorAll("[data-install]")) button.onclick = () => smartRun(async () => {
             const module = button.dataset.install;
-            if (!confirm(tr("Download the selected component on the server?", "Скачать выбранный компонент на сервер?"))) return;
+            if (!confirm(module === "faces" ? tr("Download Buffalo L for non-commercial research or under a separate license?", "Скачать Buffalo L для некоммерческого исследования или по отдельной лицензии?") : tr("Download the selected component on the server?", "Скачать выбранный компонент на сервер?"))) return;
             showSmart(await api("smart", {action:"install", module}));
         });
         for (const button of page.querySelectorAll("[data-job]")) button.onclick = () => smartRun(async () => {

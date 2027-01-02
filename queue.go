@@ -237,12 +237,23 @@ func (c *catalog) thumbs(ctx context.Context, r *http.Request) (any, error) {
 			frames, capacity = c.frameCapacity()
 		}
 		automatic := frames && !c.smartSettings().ManualOnly
+		// A manually queued original also prepares the missing preview. Give
+		// it priority before a normal preview would reopen the same file.
+		allowOriginals := frames && (!removeOnly || q.Get("originals") == "1")
+		if allowOriginals && !automatic {
+			tasks, err := c.originalTasks(ctx, capacity)
+			if err != nil || len(tasks) > 0 {
+				return thumbBatch{Tasks: tasks}, err
+			}
+		}
 		b, err := c.tasks(ctx, removeOnly || (automatic && capacity == 0))
 		b.Frames = automatic
 		if automatic && capacity > 0 && len(b.Tasks) > capacity {
 			b.Tasks = b.Tasks[:capacity]
 		}
-		if err == nil && frames && !removeOnly && len(b.Tasks) == 0 {
+		// Upgraded warmers can submit originals without writing a thumbnail
+		// at the SSD warm limit. Older clients require removal-only batches.
+		if err == nil && allowOriginals && automatic && len(b.Tasks) == 0 {
 			b.Tasks, err = c.originalTasks(ctx, capacity)
 		}
 		return b, err
@@ -278,12 +289,21 @@ func (c *catalog) thumbs(ctx context.Context, r *http.Request) (any, error) {
 	return batch, err
 }
 
-const cachedSmartJobs = `INSERT INTO smart_jobs(thumb,module,version,state)
- SELECT ?,module,version,'pending' FROM smart_modules WHERE active=1
+// A preview receipt covers only pHash in original-only mode. Face and
+// description work starts on an actual frame handoff, never on a cache hit.
+const cacheAnalysisOnly = ` AND (module='similar' OR NOT EXISTS(
+ SELECT 1 FROM smart_config WHERE id=1 AND json_extract(data,'$.high_resolution'))) `
+
+const smartSubmission = `INSERT INTO smart_jobs(thumb,module,version,state)
+ SELECT ?,module,version,'pending' FROM smart_modules WHERE active=1`
+const smartSubmissionConditions = `
  AND NOT EXISTS(SELECT 1 FROM smart_config WHERE id=1 AND json_extract(data,'$.manual_only'))
  AND EXISTS(SELECT 1 FROM files WHERE thumb<>'' AND thumb=? AND kind='photo')
  ON CONFLICT(thumb,module) DO UPDATE SET state='pending',version=excluded.version
  WHERE smart_jobs.state='missing' OR smart_jobs.version<>excluded.version`
+
+const frameSmartJobs = smartSubmission + smartSubmissionConditions
+const previewSmartJobs = smartSubmission + cacheAnalysisOnly + smartSubmissionConditions
 
 func (c *catalog) ack(ctx context.Context, r *http.Request) (any, error) {
 	if r.Header.Get("Content-Type") != "application/json" {
@@ -304,7 +324,7 @@ func (c *catalog) ack(ctx context.Context, r *http.Request) (any, error) {
 		// A foreground preview can repopulate a key after LRU eviction.
 		// It has no warmer receipt ID and cannot acknowledge a different job.
 		if v.State == "cached" && v.ID == 0 && previewKey.MatchString(v.Key) {
-			_, err = tx.ExecContext(ctx, cachedSmartJobs, v.Key, v.Key)
+			_, err = tx.ExecContext(ctx, previewSmartJobs, v.Key, v.Key)
 			if err != nil {
 				return nil, err
 			}
@@ -318,6 +338,15 @@ func (c *catalog) ack(ctx context.Context, r *http.Request) (any, error) {
 			// A successful frame POST has already consumed the job atomically.
 			continue
 		case "frame_failed":
+			// A pause rejects frame uploads already in flight. Keep those
+			// receipts waiting for resume, using the transaction's settings.
+			var paused bool
+			if err = tx.QueryRowContext(ctx, "SELECT json_extract(data,'$.paused') FROM smart_config WHERE id=1").Scan(&paused); err != nil {
+				return nil, err
+			}
+			if paused {
+				continue
+			}
 			err = receiveOriginal(ctx, tx, v.ID, "", "fallback")
 			if errors.Is(err, sql.ErrNoRows) {
 				err = nil
@@ -328,7 +357,7 @@ func (c *catalog) ack(ctx context.Context, r *http.Request) (any, error) {
 			_, err = tx.ExecContext(ctx, "UPDATE previews SET state='ready',due=0 WHERE id=? AND state IN ('new','retry')", v.ID)
 			if err == nil {
 				_, err = tx.ExecContext(ctx, `INSERT INTO smart_jobs(thumb,module,version,state)
- SELECT key,module,version,'pending' FROM previews CROSS JOIN smart_modules WHERE id=? AND state='ready' AND active=1
+ SELECT key,module,version,'pending' FROM previews CROSS JOIN smart_modules WHERE id=? AND state='ready' AND active=1`+cacheAnalysisOnly+`
  AND NOT EXISTS(SELECT 1 FROM smart_config WHERE id=1 AND json_extract(data,'$.manual_only'))
  AND EXISTS(SELECT 1 FROM files WHERE thumb<>'' AND thumb=key AND kind='photo')
  ON CONFLICT(thumb,module) DO UPDATE SET state='pending',version=excluded.version

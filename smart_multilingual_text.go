@@ -2,185 +2,143 @@ package main
 
 import (
 	"encoding/binary"
-	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 )
 
-// The pinned multilingual DistilBERT checkpoint is cased. Use the original
-// prompt, not the lowercased or accent-folded representation used in SQL.
 const (
-	textSequenceLimit = 128 // sentence_bert_config.json, including CLS and SEP
-	textHiddenSize    = 768
-	textOutputSize    = 512
+	textSequenceLimit = 64 // SigLIP 2 uses EOS followed by right padding, no BOS.
+	textOutputSize    = 768
+	siglipVocabSize   = 256000
+	siglipFirstByte   = 217
+	siglipFirstPiece  = 473
 )
 
 type multilingualText struct {
-	vocab   map[string]int64
-	weights []float32
+	vocab map[string]int
 }
 
 func loadMultilingualText(dir string) (*multilingualText, error) {
-	read := func(name string) ([]byte, error) {
-		if err := smartAssets[name].verify(dir); err != nil {
-			return nil, err
+	if err := smartAssets[smartTextVocab].verify(dir); err != nil {
+		return nil, err
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, smartTextVocab))
+	if err != nil {
+		return nil, err
+	}
+	return parseSiglipVocab(raw)
+}
+
+// Read the length-delimited field #1 from this exact, digest-checked
+// SentencePiece ModelProto and its nested SentencePiece messages.
+func siglipField(data []byte) (value, rest []byte, ok bool) {
+	if len(data) < 2 || data[0] != 0x0a {
+		return nil, nil, false
+	}
+	n, used := binary.Uvarint(data[1:])
+	if used < 1 || n == 0 || n > uint64(len(data)-used-1) {
+		return nil, nil, false
+	}
+	data = data[1+used:]
+	return data[:n], data[n:], true
+}
+
+func parseSiglipVocab(raw []byte) (*multilingualText, error) {
+	invalid := errors.New("unexpected SigLIP 2 tokenizer")
+	vocab := make(map[string]int, siglipVocabSize)
+	for id := 0; id < siglipVocabSize; id++ {
+		piece, next, ok := siglipField(raw)
+		if !ok {
+			return nil, invalid
 		}
-		return os.ReadFile(filepath.Join(dir, name))
-	}
-	raw, err := read(smartTextVocab)
-	if err != nil {
-		return nil, err
-	}
-	vocab := make(map[string]int64, 119547)
-	var id int64
-	for line := range strings.SplitSeq(strings.TrimSuffix(string(raw), "\n"), "\n") {
-		vocab[strings.TrimSuffix(line, "\r")] = id
-		id++
-	}
-	if len(vocab) != 119547 || vocab["[UNK]"] != 100 || vocab["[CLS]"] != 101 || vocab["[SEP]"] != 102 {
-		return nil, errors.New("unexpected multilingual vocabulary")
-	}
-	dense, err := read(smartTextDense)
-	if err != nil {
-		return nil, err
-	}
-	weights, err := textProjectionWeights(dense)
-	if err != nil {
-		return nil, err
-	}
-	return &multilingualText{vocab: vocab, weights: weights}, nil
-}
-
-// Accept only this model's single bias-free linear projection. Offsets in
-// safetensors are relative to the end of the length-prefixed JSON header.
-func textProjectionWeights(data []byte) ([]float32, error) {
-	const size = textHiddenSize * textOutputSize * 4
-	n := len(data) - 8 - size
-	if n < 2 || n > 4096 || binary.LittleEndian.Uint64(data) != uint64(n) {
-		return nil, errors.New("invalid multilingual projection size")
-	}
-	var header struct {
-		Weight struct {
-			Type    string `json:"dtype"`
-			Shape   []int  `json:"shape"`
-			Offsets []int  `json:"data_offsets"`
-		} `json:"linear.weight"`
-	}
-	if json.Unmarshal(data[8:8+n], &header) != nil || header.Weight.Type != "F32" ||
-		!slices.Equal(header.Weight.Shape, []int{textOutputSize, textHiddenSize}) ||
-		!slices.Equal(header.Weight.Offsets, []int{0, size}) {
-		return nil, errors.New("invalid multilingual projection layout")
-	}
-	return unpackVector(data[8+n:]), nil
-}
-
-// Match BertNormalizer's CJK ranges and BertPreTokenizer's punctuation split.
-// In particular, ASCII symbols such as '$' and '+' are separate tokens.
-func bertSeparate(r rune) bool {
-	if r < 128 {
-		return r >= '!' && r <= '/' || r >= ':' && r <= '@' || r >= '[' && r <= '`' || r >= '{' && r <= '~'
-	}
-	return unicode.IsPunct(r) || r >= 0x3400 && r <= 0x4DBF || r >= 0x4E00 && r <= 0x9FFF ||
-		r >= 0xF900 && r <= 0xFAFF || r >= 0x20000 && r <= 0x2A6DF || r >= 0x2A700 && r <= 0x2B73F ||
-		r >= 0x2B740 && r <= 0x2B81F || r >= 0x2B820 && r <= 0x2CEAF || r >= 0x2F800 && r <= 0x2FA1F
-}
-
-// Greedy longest-match-first WordPiece. If any suffix fails, replace the
-// entire word by one [UNK], including any prefix already matched.
-func (m *multilingualText) wordPieces(ids []int64, word []rune) []int64 {
-	before := len(ids)
-	if len(word) > 100 {
-		return append(ids, m.vocab["[UNK]"])
-	}
-	for start := 0; start < len(word); {
-		end := len(word)
-		for ; end > start; end-- {
-			key := string(word[start:end])
-			if start != 0 {
-				key = "##" + key
+		raw = next
+		name, tail, ok := siglipField(piece)
+		if !ok || !utf8.Valid(name) || len(tail) < 5 || tail[0] != 0x15 {
+			return nil, invalid
+		}
+		// All normal pieces in Gemma's tokenizer.model are sorted by
+		// descending BPE score. A lower ID wins, then the leftmost pair.
+		if len(tail) == 5 {
+			score := math.Float32frombits(binary.LittleEndian.Uint32(tail[1:]))
+			if score != float32(siglipFirstPiece-id) {
+				return nil, invalid
 			}
-			if id, ok := m.vocab[key]; ok {
-				ids = append(ids, id)
-				break
-			}
+		} else if len(tail) != 7 || tail[5] != 0x18 {
+			return nil, invalid
 		}
-		if end == start {
-			return append(ids[:before], m.vocab["[UNK]"])
-		}
-		start = end
+		vocab[string(name)] = id
 	}
-	return ids
+	if len(vocab) != siglipVocabSize || vocab["<eos>"] != 1 || vocab["<0x00>"] != siglipFirstByte ||
+		vocab["<0xFF>"] != siglipFirstByte+255 || vocab["in"] != siglipFirstPiece {
+		return nil, invalid
+	}
+	return &multilingualText{vocab: vocab}, nil
+}
+
+// Match the SigLIP 2 "canonicalize" option used by Immich. Collapse
+// whitespace, remove ASCII punctuation and lowercase before Gemma BPE.
+// There is no leading dummy space or additional Unicode normalization.
+func siglipClean(text string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r == ' ':
+			return '▁'
+		case r >= '!' && r <= '/' || r >= ':' && r <= '@' || r >= '[' && r <= '`' || r >= '{' && r <= '~':
+			return -1
+		}
+		return unicode.ToLower(r)
+	}, strings.Join(strings.Fields(text), " "))
 }
 
 func (m *multilingualText) tokens(text string) []int64 {
-	ids := []int64{m.vocab["[CLS]"]}
-	var word []rune
-	flush := func() {
-		ids = m.wordPieces(ids, word)
-		word = word[:0]
+	text = siglipClean(text)
+	if text == "" {
+		return nil
 	}
-	for len(text) > 0 && len(ids) < textSequenceLimit-1 {
-		if text[0] == '[' {
-			if last := strings.IndexByte(text[:min(len(text), 6)], ']'); last >= 0 {
-				token := text[:last+1]
-				switch token {
-				case "[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]":
-					flush()
-					ids = append(ids, m.vocab[token])
-					text = text[len(token):]
-					continue
-				}
+	// Search phrases are bounded to 256 code points. Keep only byte offsets
+	// into the original string so merging never allocates substrings.
+	bounds := make([]int, 0, len(text)+1)
+	for i := range text {
+		bounds = append(bounds, i)
+	}
+	bounds = append(bounds, len(text))
+	for {
+		best, rank := -1, siglipVocabSize
+		for i := 0; i+2 < len(bounds); i++ {
+			if id, ok := m.vocab[text[bounds[i]:bounds[i+2]]]; ok && id < rank {
+				best, rank = i, id
 			}
 		}
-		r, n := utf8.DecodeRuneInString(text)
-		text = text[n:]
-		switch {
-		case r == '\t' || r == '\r' || r == '\n':
-			flush()
-		case r == utf8.RuneError || unicode.Is(unicode.C, r):
-			continue
-		case unicode.IsSpace(r):
-			flush()
-		case bertSeparate(r):
-			flush()
-			ids = m.wordPieces(ids, []rune{r})
-		default:
-			word = append(word, r)
+		if best < 0 {
+			break
+		}
+		bounds = append(bounds[:best+1], bounds[best+2:]...)
+	}
+	ids := make([]int64, textSequenceLimit)
+	n := 0
+	for i := 0; i+1 < len(bounds) && n < textSequenceLimit-1; i++ {
+		piece := text[bounds[i]:bounds[i+1]]
+		if id, ok := m.vocab[piece]; ok {
+			ids[n] = int64(id)
+			n++
+		} else {
+			for j := 0; j < len(piece) && n < textSequenceLimit-1; j++ {
+				ids[n] = int64(siglipFirstByte) + int64(piece[j])
+				n++
+			}
 		}
 	}
-	flush()
-	ids = ids[:min(len(ids), textSequenceLimit-1)]
-	return append(ids, m.vocab["[SEP]"])
-}
-
-// One unpadded sequence per request. Mean pooling includes both special
-// boundary tokens, then 2_Dense projects from 768 to the image's 512 axes.
-func (m *multilingualText) project(hidden []float32, n int) ([]float32, error) {
-	if n < 2 || n > textSequenceLimit || len(hidden) != n*textHiddenSize || len(m.weights) != textOutputSize*textHiddenSize {
-		return nil, errors.New("unexpected multilingual output shape")
-	}
-	var pooled [textHiddenSize]float32
-	for i, x := range hidden {
-		pooled[i%textHiddenSize] += x
-	}
-	for i := range pooled {
-		pooled[i] /= float32(n)
-	}
-	vector := make([]float32, textOutputSize)
-	for i := range vector {
-		row := m.weights[i*textHiddenSize : (i+1)*textHiddenSize]
-		vector[i] = float32(dotVector(row, pooled[:]))
-	}
-	return unitVector(vector, textOutputSize)
+	ids[n] = 1
+	return ids
 }
 
 func (e *smartEngine) encodeSearchText(text string) ([]float32, error) {
-	if !utf8.ValidString(text) || len(text) > 4096 || strings.TrimSpace(text) == "" {
+	if !utf8.ValidString(text) || utf8.RuneCountInString(text) > 256 || strings.TrimSpace(text) == "" {
 		return nil, badQuery
 	}
 	if e.textModel == nil {
@@ -191,21 +149,19 @@ func (e *smartEngine) encodeSearchText(text string) ([]float32, error) {
 		e.textModel = model
 	}
 	ids := e.textModel.tokens(text)
-	if len(ids) <= 2 {
+	if len(ids) == 0 {
 		return nil, badQuery
 	}
-	mask := make([]int64, len(ids))
-	for i := range mask {
-		mask[i] = 1
-	}
-	shape := []int64{1, int64(len(ids))}
-	// ort.infer verifies the pinned ONNX digest before opening its session.
+	// The projected, final token's representation is trained with all 64
+	// positions present. The exported model accepts no attention mask.
 	out, err := e.ort.infer(e.dir, smartTextModel, []smartTensor{
-		{name: "input_ids", ints: ids, shape: shape},
-		{name: "attention_mask", ints: mask, shape: shape},
-	}, []string{"last_hidden_state"})
+		{name: "input_ids", ints: ids, shape: []int64{1, textSequenceLimit}},
+	}, []string{"pooler_output"})
 	if err != nil {
 		return nil, err
 	}
-	return e.textModel.project(out[0], len(ids))
+	if len(out) != 1 {
+		return nil, errors.New("missing SigLIP 2 text embedding")
+	}
+	return unitVector(out[0], textOutputSize)
 }

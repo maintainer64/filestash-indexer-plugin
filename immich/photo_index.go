@@ -11,28 +11,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 )
 
-// Count different photo versions, not face boxes or paths to the same
-// thumbnail. A name is an explicit choice and bypasses this minimum.
-const minimumFaces = 3
-
-type portraitPhotos [minimumFaces]string
-
-func (p *portraitPhotos) observe(thumb string) {
-	for i, seen := range p {
-		if seen == thumb {
-			return
-		}
-		if seen == "" {
-			p[i] = thumb
-			return
-		}
-	}
-}
+// A single visible face can be displayed even before more matches arrive.
+const minimumFaces = 1
 
 type photoFace struct {
 	ID, Name  string
@@ -129,7 +113,7 @@ func (c *rankingClient) forSnapshot(ctx context.Context, s viewSnapshot) (photoI
 		preferred = "EXISTS(SELECT 1 FROM smart_covers c WHERE c.person=p.id AND c.thumb=x.thumb)"
 	}
 	rows, err := c.catalog.db.QueryContext(ctx, `
- SELECT f.path,f.stamp,f.thumb,p.id,p.name,b.box,`+preferred+` FROM (`+catalogSelect+`) f
+ SELECT f.path,f.stamp,p.id,p.name,b.box,`+preferred+` FROM (`+catalogSelect+`) f
  JOIN smart_faces x ON f.thumb=x.thumb JOIN smart_people p ON x.person=p.id
  JOIN smart_boxes b ON b.thumb=x.thumb AND b.n=x.n
  WHERE f.kind='photo' AND f.thumb<>'' AND p.ignored=0 AND
@@ -140,13 +124,12 @@ func (c *rankingClient) forSnapshot(ctx context.Context, s viewSnapshot) (photoI
 	}
 	defer rows.Close()
 	cfg.People = make(map[string][]photoFace)
-	captures := make(map[string]portraitPhotos)
 	for rows.Next() {
 		var a Asset
 		var id int64
-		var thumb, name, raw string
+		var name, raw string
 		var selected bool
-		if err := rows.Scan(&a.Path, &a.Stamp, &thumb, &id, &name, &raw, &selected); err != nil {
+		if err := rows.Scan(&a.Path, &a.Stamp, &id, &name, &raw, &selected); err != nil {
 			return photoIndex{}, err
 		}
 		c.catalog.identify(&a)
@@ -162,29 +145,10 @@ func (c *rankingClient) forSnapshot(ctx context.Context, s viewSnapshot) (photoI
 		h[6] = h[6]&15 | 0x40
 		h[8] = h[8]&63 | 0x80
 		pid := fmt.Sprintf("%x-%x-%x-%x-%x", h[:4], h[4:6], h[6:8], h[8:10], h[10:16])
-		if name == "" {
-			seen := captures[pid]
-			seen.observe(thumb)
-			captures[pid] = seen
-		}
 		cfg.People[a.ID] = append(cfg.People[a.ID], photoFace{ID: pid, Name: name, Box: box, preferred: selected})
 	}
 	if err := rows.Err(); err != nil {
 		return photoIndex{}, err
-	}
-	// Filter once before publishing the immutable snapshot. REST, search,
-	// details and mobile deltas must agree on both people and their links.
-	// The indexer retains every observation for future matches. The third
-	// visible capture publishes all three even if the files did not change.
-	for id, faces := range cfg.People {
-		faces = slices.DeleteFunc(faces, func(face photoFace) bool {
-			return face.Name == "" && captures[face.ID][minimumFaces-1] == ""
-		})
-		if len(faces) == 0 {
-			delete(cfg.People, id)
-		} else {
-			cfg.People[id] = faces
-		}
 	}
 	return cfg, nil
 }

@@ -172,7 +172,7 @@ func TestSmartPeopleAdmin(t *testing.T) {
 
 // Old signatures and boxes stay visible on their original capture. They
 // cannot enroll a new image or move to a different detection on reanalysis.
-func TestAuraFaceLegacyIsolation(t *testing.T) {
+func TestBuffaloLegacyIsolation(t *testing.T) {
 	c, _, _ := fixture(t)
 	ctx := t.Context()
 	const key = "legacy"
@@ -185,7 +185,7 @@ func TestAuraFaceLegacyIsolation(t *testing.T) {
 	must(t, err)
 	next := putPeople(t, c, "new", personVector(1, 0))[0]
 	if next <= 2 {
-		t.Fatal("AuraFace was assigned a legacy identity")
+		t.Fatal("Buffalo was assigned a legacy identity")
 	}
 	if err = c.editPerson(ctx, personChange{Action: "merge", ID: next, Target: 1}); err != sql.ErrNoRows {
 		t.Fatal("cross-model merge was not rejected", err)
@@ -218,12 +218,12 @@ func TestAuraFaceLegacyIsolation(t *testing.T) {
 	}
 }
 
-func TestAuraFaceInput(t *testing.T) {
+func TestBuffaloInput(t *testing.T) {
 	p := searchImagePattern(112, 112)
 	p.rgb[0] = [3]float32{0, 127.5, 255}
-	in := auraFaceInput(p, smartWarp{a: 1})
-	if in.name != "data" || fmt.Sprint(in.shape) != "[1 3 112 112]" || len(in.pixels) != 112*112*3 {
-		t.Fatal("unexpected AuraFace input", in.name, in.shape)
+	in := buffaloFaceInput(p, smartWarp{a: 1})
+	if in.name != "input.1" || fmt.Sprint(in.shape) != "[1 3 112 112]" || len(in.pixels) != 112*112*3 {
+		t.Fatal("unexpected Buffalo input", in.name, in.shape)
 	}
 	for c, expected := range []float32{-1, 0, 1} {
 		if got := in.pixels[c*112*112]; math.Abs(float64(got-expected)) > 1e-6 {
@@ -232,7 +232,7 @@ func TestAuraFaceInput(t *testing.T) {
 	}
 }
 
-func TestAuraFaceRuntime(t *testing.T) {
+func TestBuffaloRuntime(t *testing.T) {
 	dir := os.Getenv("INDEXER_SMART_TEST_DIR")
 	if dir == "" {
 		t.Skip("set INDEXER_SMART_TEST_DIR to verified Windows x64 assets")
@@ -242,13 +242,13 @@ func TestAuraFaceRuntime(t *testing.T) {
 	v, err := e.encodeFace(searchImagePattern(112, 112), smartWarp{a: 1})
 	must(t, err)
 	if len(v) != 512 || !(math.Abs(dotVector(v, v)-1) < 1e-5) {
-		t.Fatal("invalid AuraFace vector")
+		t.Fatal("invalid Buffalo vector")
 	}
 	// Reference from the pinned ONNX model with ORT 1.22 CPU, synthetic
 	// RGB pattern, per-channel (value - 127.5) / 127.5, then L2 norm.
-	for i, want := range []float64{.01885176, .02197148, -.01203380, -.00195262, -.05671234, -.09402021} {
+	for i, want := range []float64{-.09512692, -.05973896, .02058965, -.02156122, .04055350, -.06573458} {
 		if math.Abs(float64(v[i])-want) > 1e-3 {
-			t.Fatalf("unexpected AuraFace value at %d", i)
+			t.Fatalf("unexpected Buffalo value at %d", i)
 		}
 	}
 }

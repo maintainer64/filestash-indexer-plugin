@@ -583,11 +583,15 @@ func TestFrameOnlyOriginalSample(t *testing.T) {
 	w := warmer{store: c, source: root, queue: q}
 	submissions := []int64{}
 	c.frameClient = testFrameSender(func(_ context.Context, key string, id int64, frame []byte) error {
-		if !c.has(key) || key != q.batch.Tasks[0].Key || id != q.batch.Tasks[0].ID {
+		if c.has(key) != (id != 105) || key != q.batch.Tasks[0].Key || id != q.batch.Tasks[0].ID {
 			t.Fatal("unbound sample")
 		}
 		submissions = append(submissions, id)
-		checkJPEGSize(t, frame, 640, 320)
+		if id == 103 {
+			checkJPEGSize(t, frame, 320, 160)
+		} else {
+			checkJPEGSize(t, frame, 640, 320)
+		}
 		if id == 102 {
 			return context.DeadlineExceeded
 		}
@@ -622,7 +626,7 @@ func TestFrameOnlyOriginalSample(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := jobForFile(103)
-	check(b, "frame_failed")
+	check(b, "frame_sent")
 	checkJPEGSize(t, c.get(b.Key), 320, 160)
 	fixtureJPEG(t, path, 30)
 	modified := time.Now().Add(-time.Minute)
@@ -632,7 +636,17 @@ func TestFrameOnlyOriginalSample(t *testing.T) {
 	d := jobForFile(104)
 	check(d, "frame_sent")
 	checkJPEGSize(t, c.get(d.Key), 400, 200)
-	if !slices.Equal(submissions, []int64{101, 102, 104}) || len(c.exif) != 0 || c.warm.generated.Load() != 2 {
+	// A new original at the SSD warm limit is still available for
+	// recognition. No existing preview may be evicted to process it.
+	if err := os.Chtimes(path, modified.Add(time.Second), modified.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	q.batch.EXIF = true
+	c.mu.Lock()
+	c.used = c.budget * 9 / 10
+	c.mu.Unlock()
+	check(jobForFile(105), "frame_sent")
+	if !slices.Equal(submissions, []int64{101, 102, 103, 104, 105}) || len(c.exif) != 1 || c.warm.generated.Load() != 2 {
 		t.Fatal("unexpected submission, receipt or cache write", submissions)
 	}
 }

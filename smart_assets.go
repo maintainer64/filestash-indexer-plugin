@@ -21,27 +21,25 @@ type smartAsset struct {
 }
 
 const (
-	smartVisionModel = "clip-vit-b32-vision-uint8.onnx"
-	smartTextModel   = "clip-multilingual-text-uint8.onnx"
-	smartTextVocab   = "clip-multilingual-vocab.txt"
-	smartTextDense   = "clip-multilingual-dense.safetensors"
-	smartYunet       = "face_detection_yunet_2023mar.onnx"
-	smartAura        = "auraface-v1.onnx"
+	smartVisionModel = "siglip2-b16-224-vision-u8.onnx"
+	smartTextModel   = "siglip2-b16-224-text-i8.onnx"
+	smartTextVocab   = "siglip2-tokenizer.model"
+	smartDetect      = "buffalo-l-det.onnx"
+	smartRecognize   = "buffalo-l-rec.onnx"
 	smartDLL         = "onnxruntime.dll"
 )
 
 var smartAssets = map[string]smartAsset{
-	smartVisionModel: {smartVisionModel, "https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/6b7c523703ae26e39be4b03774966f8571c7f523/onnx/vision_model_quantized.onnx", "583fd1110a514667812fee7d684952aaf82a99b959760c8d7dca7e0ab9839299", 89117001},
-	smartTextModel:   {smartTextModel, "https://huggingface.co/sentence-transformers/clip-ViT-B-32-multilingual-v1/resolve/58edf8cada9e398793dca955574a48cbb7f18be2/onnx/model_quint8_avx2.onnx", "fbc8fbeaa5237d96bd1bf430057c70d34de8334a463e933a5faa305f6caeed9c", 135377779},
-	smartTextVocab:   {smartTextVocab, "https://huggingface.co/sentence-transformers/clip-ViT-B-32-multilingual-v1/resolve/58edf8cada9e398793dca955574a48cbb7f18be2/vocab.txt", "fe0fda7c425b48c516fc8f160d594c8022a0808447475c1a7c6d6479763f310c", 995526},
-	smartTextDense:   {smartTextDense, "https://huggingface.co/sentence-transformers/clip-ViT-B-32-multilingual-v1/resolve/58edf8cada9e398793dca955574a48cbb7f18be2/2_Dense/model.safetensors", "d12568dc7300970a4d3dbb49068ad16cd89b99840b74b026f8e48071e9414f74", 1572984},
-	smartYunet:       {smartYunet, "https://huggingface.co/opencv/face_detection_yunet/resolve/3cc26e7f1014a5ee5d74a42acee58bafc9d0a310/" + smartYunet, "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4", 232589},
-	smartAura:        {smartAura, "https://huggingface.co/fal/AuraFace-v1/resolve/af6d057c9b0ec4071d4c49c80e3539258798b609/glintr100.onnx", "a7933ea5330113b01c9b60351d8f4c33003f145d8470ac5f0e52ee2effe25c60", 260694151},
+	smartVisionModel: {smartVisionModel, "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/dedd1e35000301332db9d8d769b3c0f9d5af72ad/onnx/vision_model_uint8.onnx", "5f2b401c1a4fc095702a5d45348e17ad46c4f87064085365b43c6e8eaa5c0070", 94553333},
+	smartTextModel:   {smartTextModel, "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/dedd1e35000301332db9d8d769b3c0f9d5af72ad/onnx/text_model_int8.onnx", "3a0603d3a00c05a80a6ded4743c16aaac7b1e62cdcc7e362e7ce418659b96400", 283438275},
+	smartTextVocab:   {smartTextVocab, "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/dedd1e35000301332db9d8d769b3c0f9d5af72ad/tokenizer.model", "61a7b147390c64585d6c3543dd6fc636906c9af3865a5548f27f31aee1d4c8e2", 4241003},
+	smartDetect:      {smartDetect, "https://huggingface.co/immich-app/buffalo_l/resolve/d09715916a0778919a770c343533641e250b8699/detection/model.onnx", "5838f7fe053675b1c7a08b633df49e7af5495cee0493c7dcf6697200b85b5b91", 16923827},
+	smartRecognize:   {smartRecognize, "https://huggingface.co/immich-app/buffalo_l/resolve/d09715916a0778919a770c343533641e250b8699/recognition/model.onnx", "4c06341c33c2ca1f86781dab0e829f88ad5b64be9fba56e56bc9ebdefc619e43", 174383860},
 	smartDLL:         {smartDLL, "https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-win-x64-1.22.0.zip", "579b636403983254346a5c1d80bd28f1519cd1e284cd204f8d4ff41f8d711559", 12418080},
 }
 var smartFiles = map[string][]string{
-	"faces":       {smartDLL, smartYunet, smartAura},
-	"description": {smartDLL, smartVisionModel, smartTextVocab, smartTextDense, smartTextModel},
+	"faces":       {smartDLL, smartDetect, smartRecognize},
+	"description": {smartDLL, smartVisionModel, smartTextVocab, smartTextModel},
 }
 
 func privateSmartDir(dir string) bool {

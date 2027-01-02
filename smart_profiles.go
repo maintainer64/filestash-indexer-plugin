@@ -82,6 +82,9 @@ func (c *catalog) initFaceProfiles() error {
 			return err
 		}
 	}
+	if err = initFaceClusters(tx); err != nil {
+		return err
+	}
 	if err = refreshFaceProfiles(context.Background(), tx); err != nil {
 		return err
 	}
@@ -144,7 +147,7 @@ func (refs faceReferences) register(ctx context.Context, tx *sql.Tx, id int64, v
 // Score one identity once. A good angle need not look like the first
 // capture. Require independent corroboration before trusting a non-seed.
 // Consensus-only assignments never become references for the next photo.
-func (refs faceReferences) score(v []float32) (float64, bool) {
+func (refs faceReferences) score(v []float32, faceScore float64) (float64, bool, float64) {
 	var first, support float64
 	var top [3]float64
 	var nearest [3][]float32
@@ -170,7 +173,7 @@ func (refs faceReferences) score(v []float32) (float64, bool) {
 		score = max(score, (first+support)/2)
 	}
 	if top[0] < faceScore || top[1] < .41 {
-		return score, direct
+		return score, direct, top[0]
 	}
 	// Two views can confirm a third picture. Preserve the threshold on
 	// their mean, and the existing margin over every competing identity.
@@ -188,7 +191,7 @@ func (refs faceReferences) score(v []float32) (float64, bool) {
 			score = max(score, min(1, top[0]+faceMargin, consensus))
 		}
 	}
-	return score, direct
+	return score, direct, top[0]
 }
 
 // Always keep the first seed. Taking only maximally different examples
@@ -296,54 +299,4 @@ func refreshFaceProfiles(ctx context.Context, tx *sql.Tx) error {
 	}
 	_, err = tx.ExecContext(ctx, "DELETE FROM smart_refresh")
 	return err
-}
-
-// Ignored people still compete, so new matches stay hidden.
-func matchFaceGroups(ctx context.Context, tx *sql.Tx, key string, faces [][]float32, matches []faceMatch) error {
-	if err := refreshFaceProfiles(ctx, tx); err != nil {
-		return err
-	}
-	// Force the (person,thumb) lookup. SQLite can otherwise use
-	// (person,length(vector)) and scan the entire group for each sample.
-	rows, err := tx.QueryContext(ctx, `SELECT s.person,s.thumb,s.role,f.vector FROM smart_samples s INDEXED BY smart_selected
- CROSS JOIN smart_faces f INDEXED BY smart_person ON f.person=s.person AND f.thumb=s.thumb
- WHERE s.selected=1 AND s.thumb<>? AND length(f.vector)=? ORDER BY s.person,s.role DESC`, key, faceDimensions*4)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	var group int64
-	var refs faceReferences
-	score := func() {
-		if len(refs) == 0 {
-			return
-		}
-		for i, v := range faces {
-			value, direct := refs.score(v)
-			if value > matches[i].first {
-				matches[i].indirect = !direct
-				if direct {
-					matches[i].profile = append(matches[i].profile[:0], refs...)
-				}
-			}
-			matches[i].observe(group, value)
-		}
-	}
-	for rows.Next() {
-		var id int64
-		var thumb string
-		var role int
-		var raw []byte
-		if err = rows.Scan(&id, &thumb, &role, &raw); err != nil {
-			return err
-		}
-		if id != group {
-			score()
-			refs = refs[:0]
-			group = id
-		}
-		refs = append(refs, faceView{key: thumb, role: role, v: unpackVector(raw)})
-	}
-	score()
-	return rows.Err()
 }

@@ -67,7 +67,7 @@ func (c *catalog) photoSearch(w http.ResponseWriter, r *http.Request, secret str
 		// The caller resolves its authorized asset UUID to a current thumbnail.
 		score = "(SELECT clip_score(vector,(SELECT vector FROM search_vectors WHERE thumb=?)) FROM search_vectors WHERE thumb=files.thumb AND thumb<>?)"
 		args = []any{query.Reference, query.Reference}
-		cutoff = 0.70
+		cutoff = 0.88
 	}
 	rows, err := c.db.QueryContext(ctx, "WITH scored AS MATERIALIZED (SELECT path,stamp,created,"+score+
 		" AS relevance FROM files WHERE kind IN ('photo','video') AND size>0 AND stamp<>'' AND "+smartNotDirty("files")+

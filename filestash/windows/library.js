@@ -230,7 +230,7 @@ function facePortrait(image, box, edge = 64) {
 // constraints apply to the photos below it, including the cover picker.
 function peopleGallery(find, select, denied) {
     const shelf = find("people-shelf"), dialog = find("people-dialog");
-    let directory, signal, selected, sending = false, showSmall = false;
+    let directory, signal, selected, sending = false;
     const portraits = new WeakMap();
     const observer = new IntersectionObserver(entries => {
         for (const {isIntersecting, target} of entries) {
@@ -280,10 +280,6 @@ function peopleGallery(find, select, denied) {
         search.placeholder = "Найти по имени";
         search.setAttribute("aria-label", search.placeholder);
         grid.className = "people-grid";
-        // Only the shelf folds small unnamed groups. Both merge pickers and
-        // direct profile links use the full directory, including singletons.
-        const primary = node === shelf ? directory.people.filter(group => group.name || group.count >= 3) : directory.people;
-        const extra = directory.people.length - primary.length;
         let similarity, hint;
         if (ranking) {
             hint = el("small");
@@ -298,15 +294,6 @@ function peopleGallery(find, select, denied) {
             node.append(hint);
         }
         node.append(search);
-        let toggle;
-        if (extra) {
-            toggle = action("", () => {
-                showSmall = !showSmall;
-                search.oninput();
-            });
-            toggle.className = "people-extra";
-            node.append(toggle);
-        }
         const note = el("small", "Показана часть групп. Выберите нужное лицо на фото в ленте «Люди» ниже.");
         search.oninput = () => {
             const query = search.value.trim().toLowerCase();
@@ -317,12 +304,7 @@ function peopleGallery(find, select, denied) {
                     "Обычный порядок. Отметьте портреты этого человека.";
             }
             note.hidden = !(ranked || directory).truncated;
-            if (toggle) {
-                toggle.hidden = Boolean(query);
-                toggle.textContent = showSmall ? "Скрыть безымянные группы с 1–2 фото" : "Показать ещё " + fmt(extra) + " · 1–2 фото";
-                toggle.setAttribute("aria-expanded", String(showSmall));
-            }
-            const people = ranked ? ranked.people : showSmall ? directory.people : primary;
+            const people = ranked ? ranked.people : directory.people;
             const matches = people.filter(group =>
                 group.id !== exclude && (group.name || "").toLowerCase().includes(query));
             // Bound the number of canvases even on very large libraries.
@@ -331,8 +313,7 @@ function peopleGallery(find, select, denied) {
                 clear(grid);
                 grid.scrollTop = 0;
                 pages.replaceChildren();
-                if (!matches.length) grid.append(el("small", extra && !query ?
-                    "Пока есть только группы без имени с одной или двумя фотографиями." : "Нет совпадений"));
+                if (!matches.length) grid.append(el("small", "Нет совпадений"));
                 const page = matches.slice(offset, offset + limit);
                 function mark() {
                     for (const [i, group] of page.entries()) {
@@ -518,7 +499,6 @@ function peopleGallery(find, select, denied) {
         selected = null;
         if (forget) {
             directory = null;
-            showSmall = false;
         }
     }
     dialog.oncancel = event => { if (sending) event.preventDefault(); };

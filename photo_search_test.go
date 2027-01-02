@@ -59,7 +59,7 @@ func TestPhotoSearchCredentialAndScope(t *testing.T) {
 	if ids := call(p, "rank", `{"q":"a.jpg"}`, 200, false); len(ids) != 1 || ids[0] != want {
 		t.Fatal(ids)
 	}
-	v := make([]float32, 512)
+	v := make([]float32, textOutputSize)
 	v[0] = 1
 	_, err := c.db.Exec("INSERT INTO search_vectors SELECT thumb,? FROM files WHERE path IN ('Shared/a.jpg','Shared/b.jpg')", packVector(v))
 	must(t, err)

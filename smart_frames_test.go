@@ -54,7 +54,7 @@ func TestOriginalFrameInputs(t *testing.T) {
 	for _, invalid := range []string{"key=../photo.jpg", query + "&" + query, query + "&job=0", query + "&path=photo.jpg"} {
 		sendFrame(t, c, invalid, b, 400)
 	}
-	for _, invalid := range [][]byte{[]byte("not a JPEG"), make([]byte, maxFrameBytes+1), frameJPEG(t, frameEdge+1), frameJPEG(t, 400)} {
+	for _, invalid := range [][]byte{[]byte("not a JPEG"), make([]byte, maxFrameBytes+1), frameJPEG(t, frameEdge+1)} {
 		sendFrame(t, c, query, invalid, 400)
 	}
 	sendFrame(t, c, "key="+strings.Repeat("a", 64)+".thumb", b, 409)
@@ -78,8 +78,8 @@ func TestOriginalFrameInputs(t *testing.T) {
 	}
 	for _, data := range [][]byte{nil, []byte("truncated")} {
 		cached, _ := c.analysisInputs(j.Key, data, []string{"faces"})
-		if cached == nil || cached.w != 100 {
-			t.Fatal("missing cache fallback")
+		if cached != nil {
+			t.Fatal("SSD preview used for an original-only job")
 		}
 	}
 	worked, err := c.nextSmart(ctx, newSmartEngine(c.smartDir))
@@ -160,7 +160,7 @@ func TestManualOriginalJobAndAck(t *testing.T) {
 	smartCall(t, c, "/v1/thumbnails/ack", "worker", fmt.Sprintf(`[{"id":%d,"state":"frame_failed"}]`, id), 200)
 	s, err = c.smartStatus(ctx)
 	must(t, err)
-	if s.Originals.Fallback != 1 || s.Pending != 1 {
+	if s.Originals.Fallback != 1 || s.Pending != 0 || s.Failed != 1 {
 		t.Fatal(s)
 	}
 	put(t, root, "new.jpg", "new")
@@ -176,6 +176,35 @@ func TestManualOriginalJobAndAck(t *testing.T) {
 		t.Fatal(s)
 	}
 	send(fmt.Sprintf("key=%s&job=%d", tasks[0].Key, tasks[0].ID), 409)
+}
+
+func TestOriginalPauseDuringUpload(t *testing.T) {
+	c, _, j := smartFixture(t)
+	ctx := t.Context()
+	cfg := c.smartSettings()
+	cfg.Faces, cfg.HighResolution = true, true
+	must(t, c.setSmartSettings(cfg))
+	must(t, c.selectOriginals(ctx, false))
+	tasks, err := c.originalTasks(ctx, 4)
+	must(t, err)
+	if len(tasks) != 1 {
+		t.Fatal(tasks)
+	}
+	id := tasks[0].ID
+	query := fmt.Sprintf("key=%s&job=%d", j.Key, id)
+	data := frameJPEG(t, 500)
+	cfg.Paused = true
+	must(t, c.setSmartSettings(cfg))
+	sendFrame(t, c, query, data, 409)
+	smartCall(t, c, "/v1/thumbnails/ack", "worker", fmt.Sprintf(`[{"id":%d,"state":"frame_failed"}]`, id), 200)
+	cfg.Paused = false
+	must(t, c.setSmartSettings(cfg))
+	tasks, err = c.originalTasks(ctx, 4)
+	must(t, err)
+	if len(tasks) != 1 || tasks[0].ID != id {
+		t.Fatal("paused upload did not resume", tasks)
+	}
+	sendFrame(t, c, query, data, 204)
 }
 
 func TestOriginalBatchSelection(t *testing.T) {
@@ -226,5 +255,116 @@ func TestFrameQueueBoundAndConfig(t *testing.T) {
 	must(t, err)
 	if s.Pending != 0 {
 		t.Fatal("rejected frame submitted")
+	}
+}
+
+func TestStrictOriginalOnlyAndPublication(t *testing.T) {
+	c, root, old := smartFixture(t)
+	ctx := t.Context()
+	cfg := c.smartSettings()
+	cfg.Faces, cfg.HighResolution = true, true
+	must(t, c.setSmartSettings(cfg))
+	// Neither enabling the mode nor a cache-only request should wake up the
+	// existing archive. The preview is genuinely available on the SSD.
+	createSample(t, c, old.Key)
+	smartAck(t, c, old)
+	must(t, c.smartSample(ctx))
+	must(t, c.smartBackfill(ctx))
+	s, err := c.smartStatus(ctx)
+	must(t, err)
+	if s.Originals.Total != 0 || s.Pending != 0 {
+		t.Fatal("unrequested read", s)
+	}
+	put(t, root, "fresh.jpg", "first publication")
+	flush(t, c, "fresh.jpg")
+	list, err := c.originalTasks(ctx, 2)
+	must(t, err)
+	if len(list) != 1 || list[0].Path != "fresh.jpg" {
+		t.Fatal("missing automatic original job", list)
+	}
+	// A combined warm-up decodes this original once and immediately
+	// satisfies the pending job. Even an original smaller than 400px works.
+	fresh := list[0]
+	sendFrame(t, c, "key="+fresh.Key, frameJPEG(t, 320), 204)
+	pic := c.popFrame()
+	if pic.key != fresh.Key {
+		t.Fatal("small original dropped")
+	}
+	must(t, c.storeSmart(ctx, fresh.Key, "faces", "done", smartResult{}))
+	list, err = c.originalTasks(ctx, 2)
+	must(t, err)
+	if len(list) != 0 {
+		t.Fatal("original requested twice", list)
+	}
+	put(t, root, "fresh.jpg", "changed the file")
+	flush(t, c, "fresh.jpg")
+	// Join an ongoing publication without queuing any duplicate key.
+	must(t, c.selectOriginals(ctx, false))
+	must(t, c.selectOriginals(ctx, false))
+	list, err = c.originalTasks(ctx, 4)
+	must(t, err)
+	if len(list) != 2 || list[0].Key == fresh.Key || list[1].Key == fresh.Key || list[0].Key == list[1].Key {
+		t.Fatal("duplicate or stale jobs", list)
+	}
+}
+
+func TestOriginalInterruptedRetry(t *testing.T) {
+	c, _, j := smartFixture(t)
+	ctx := t.Context()
+	cfg := c.smartSettings()
+	cfg.Faces, cfg.HighResolution, cfg.ManualOnly = true, true, true
+	must(t, c.setSmartSettings(cfg))
+	must(t, c.selectOriginals(ctx, false))
+	pending := func() thumbTask {
+		t.Helper()
+		tasks, err := c.originalTasks(ctx, 1)
+		must(t, err)
+		if len(tasks) != 1 || tasks[0].Key != j.Key {
+			t.Fatal("missing interrupted receipt", tasks)
+		}
+		return tasks[0]
+	}
+	send := func() {
+		t.Helper()
+		sendFrame(t, c, fmt.Sprintf("key=%s&job=%d", j.Key, pending().ID), frameJPEG(t, 500), 204)
+	}
+	send()
+	cfg.Paused = true
+	must(t, c.setSmartSettings(cfg))
+	cfg.Paused = false
+	must(t, c.setSmartSettings(cfg))
+	send()
+	// Simulate losing all transient data between POST and worker commit.
+	c.smart.frames = nil
+	_, err := c.db.Exec(originalSchema)
+	must(t, err)
+	task := pending()
+	fail := fmt.Sprintf(`[{"id":%d,"state":"frame_failed"}]`, task.ID)
+	smartCall(t, c, "/v1/thumbnails/ack", "worker", fail, 200)
+	s, err := c.smartStatus(ctx)
+	must(t, err)
+	if s.Failed != 1 || s.Pending != 0 || s.Originals.Fallback != 1 || s.Originals.Waiting != 0 {
+		t.Fatal("failed original automatically retried", s)
+	}
+	must(t, c.retryAnalysis(ctx))
+	if pending().ID == task.ID {
+		t.Fatal("retry reused a stale receipt")
+	}
+	smartCall(t, c, "/v1/thumbnails/ack", "worker", fail, 200)
+	send()
+	c.popFrame()
+	c.recoverOriginal(ctx, j.Key, fmt.Errorf("store failed"))
+	s, err = c.smartStatus(ctx)
+	must(t, err)
+	if s.Failed != 1 || s.Originals.Waiting != 0 || s.Error == "" {
+		t.Fatal("persistent failure would re-read the original", s)
+	}
+	must(t, c.retryAnalysis(ctx))
+	pending()
+	must(t, c.cancelOriginals(ctx))
+	s, err = c.smartStatus(ctx)
+	must(t, err)
+	if s.Pending != 0 || s.Originals.Waiting != 0 || s.Missing != 1 {
+		t.Fatal("cancelled receipt left unreachable work", s)
 	}
 }

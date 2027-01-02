@@ -104,24 +104,16 @@ try {
     await shelf.getByText("Показана часть", {exact:false}).waitFor();
     const shelfCards = shelf.locator(".person-card");
     const extra = shelf.locator(".people-extra");
-    assert.equal(await shelfCards.count(), 6);
-    assert.deepEqual(await shelfCards.locator("bdi").allTextContents(), ["Аня","Лена","Оля","Без имени","Без имени","Женя"]);
-    assert.deepEqual(await shelfCards.locator("small").allTextContents(), ["1 фото","2 фото","2 фото","3 фото","4 фото","2 фото"]);
-    assert.equal(await extra.getAttribute("aria-expanded"), "false");
-    assert.match(await extra.textContent(), /47/);
-    assert.ok(!thumbs.includes("/test/a #5.jpg"));
-    await extra.click();
+    assert.equal(await extra.count(), 0);
     assert.equal(await shelfCards.count(), 36);
-    assert.equal(await extra.getAttribute("aria-expanded"), "true");
+    assert.deepEqual((await shelfCards.locator("small").allTextContents()).slice(0,6), ["1 фото","2 фото","2 фото","3 фото","4 фото","1 фото"]);
     assert.ok(await shelf.evaluate(node => node.scrollWidth <= node.clientWidth));
     await shelfCards.nth(5).click();
     await button(shelf, "Дать имя").waitFor();
     assert.ok(page.url().includes("person=6"));
     await click(shelf, "Все люди");
-    await extra.waitFor();
-    assert.equal(await extra.getAttribute("aria-expanded"), "true");
-    await extra.click();
-    assert.equal(await shelfCards.count(), 6);
+    await shelfCards.first().waitFor();
+    assert.equal(await shelfCards.count(), 36);
     assert.equal(gets, 1);
     await shelf.getByRole("searchbox").fill("АНЯ");
     assert.equal(await extra.isVisible(), false);
@@ -255,9 +247,7 @@ try {
     await button(shelf, "Дать имя").waitFor();
     assert.equal(requests.at(-1).person, "6");
     await click(shelf, "Все люди");
-    await shelf.getByText("Пока есть только группы", {exact:false}).waitFor();
-    assert.equal(await shelfCards.count(), 0);
-    await extra.click();
+    await shelf.getByText("1 фото").waitFor();
     assert.equal(await shelfCards.count(), 1);
     people[0].count = 3;
     await page.click("[data-refresh]");
@@ -265,7 +255,7 @@ try {
     assert.equal(await extra.count(), 0);
     assert.equal(await shelfCards.count(), 1);
     assert.deepEqual(errors, []);
-    console.log("People threshold, direct links, gallery, search, rename, cover, similarity ordering with fallback, pair and bulk merge and duration checks passed.");
+    console.log("Single-photo portraits, direct links, gallery, search, rename, cover, similarity ordering with fallback, pair and bulk merge and duration checks passed.");
 } finally {
     await browser.close();
 }

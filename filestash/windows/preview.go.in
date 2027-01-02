@@ -182,7 +182,9 @@ func render(data []byte, size int, mime string, wantFrame bool) ([]byte, []byte,
 	if err != nil || !valid(cfg) {
 		return nil, nil, common.ErrNotValid
 	}
-	wantFrame = wantFrame && size == thumb && max(cfg.Width, cfg.Height) > thumb
+	// A small original can be the only copy. Analyze its oriented pixels
+	// directly rather than decoding a JPEG from the thumbnail cache.
+	wantFrame = wantFrame && size == thumb
 	var src image.Image
 	r.Reset(data)
 	if mime == "image/heic" {
@@ -211,11 +213,15 @@ func render(data []byte, size int, mime string, wantFrame bool) ([]byte, []byte,
 	if err != nil || !wantFrame {
 		return preview, nil, err
 	}
-	frame, err := scaledJPEG(src, analysisEdge)
-	if err != nil || len(frame) > 2<<20 {
-		return preview, nil, nil
+	// Highly textured originals can exceed the transient transport budget.
+	// Always resample from the oriented original, never from the preview.
+	for _, edge := range []int{analysisEdge, 1280, 1024} {
+		frame, err := scaledJPEG(src, edge)
+		if err == nil && len(frame) <= 2<<20 {
+			return preview, frame, nil
+		}
 	}
-	return preview, frame, nil
+	return preview, nil, nil
 }
 
 func embeddedPreview(data []byte, opt heic.Options) image.Image {

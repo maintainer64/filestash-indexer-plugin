@@ -37,7 +37,7 @@ func publicMobile(w http.ResponseWriter, r *http.Request, origin string, configs
 			"externalDomain": origin, "isInitialized": true, "isOnboarded": true,
 			"maintenanceMode": false, "publicUsers": false, "loginPageMessage": "",
 			"oauthButtonText": button, "oauthAccountManagementUrl": "",
-			"mapDarkStyleUrl": "", "mapLightStyleUrl": "", "minFaces": 2,
+			"mapDarkStyleUrl": "", "mapLightStyleUrl": "", "minFaces": minimumFaces,
 			"trashDays": 0, "userDeleteDelay": 0,
 		}
 	case "/api/server/media-types":

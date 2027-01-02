@@ -76,6 +76,7 @@ func (c *catalog) publish(ctx context.Context, files []file, old map[string]file
 	// Higher job IDs are served first. Make the initial backlog newest-first too.
 	keys := slices.Sorted(maps.Keys(affected))
 	slices.SortStableFunc(keys, func(a, b string) int { return cmp.Compare(affected[a], affected[b]) })
+	analysis := c.smartSettings()
 	for _, key := range keys {
 		var linked bool
 		var state string
@@ -95,6 +96,13 @@ func (c *catalog) publish(ctx context.Context, files []file, old map[string]file
 		if _, e = tx.ExecContext(ctx, `INSERT INTO previews(key,state) VALUES(?,?)
  ON CONFLICT(key) DO UPDATE SET id=excluded.id,state=excluded.state,due=0`, key, state); e != nil {
 			return e
+		}
+		// Commit original analysis with the new preview until the producer
+		// hands off a frame. No second read if preview generation succeeds.
+		if linked && analysis.HighResolution && !analysis.ManualOnly && (analysis.Faces || analysis.Description) {
+			if _, e = tx.ExecContext(ctx, automaticOriginal, key); e != nil {
+				return e
+			}
 		}
 	}
 	for _, j := range done {

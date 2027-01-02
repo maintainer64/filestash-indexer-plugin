@@ -10,23 +10,21 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
-	"time"
 )
 
 // Transient inputs are local to the preview producer and the analysis worker.
-// Only versioned jobs are durable. After a restart the ordinary sealed preview
-// can satisfy the same job without a second read of the original.
+// A durable receipt restores interrupted work. Keep at most 24 MiB of JPEGs
+// until the consumer is ready. A timeout here would continually wake the HDD
+// when background work yields to an extended foreground session.
 const (
 	frameEdge     = 1600
 	maxFrameBytes = 2 << 20
 	maxFrames     = 12
-	frameLifetime = 2 * time.Minute
 )
 
 type analysisFrame struct {
-	key     string
-	data    []byte
-	expires time.Time
+	key  string
+	data []byte
 }
 
 func (cfg smartConfig) canAnalyzeFrames() bool {
@@ -41,7 +39,7 @@ func (c *catalog) frameCapacity() (bool, int) {
 		return false, 0
 	}
 	ready := smartReady(c.smartDir)
-	if !(cfg.Faces && ready["faces"] || cfg.Description && ready["description"]) {
+	if (cfg.Faces && !ready["faces"]) || (cfg.Description && !ready["description"]) {
 		return false, 0
 	}
 	c.smart.mu.Lock()
@@ -77,7 +75,7 @@ func (c *catalog) frameAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg, err := jpeg.DecodeConfig(bytes.NewReader(data))
-	if err != nil || cfg.Width < 1 || cfg.Height < 1 || max(cfg.Width, cfg.Height) > frameEdge || max(cfg.Width, cfg.Height) <= 400 {
+	if err != nil || cfg.Width < 1 || cfg.Height < 1 || max(cfg.Width, cfg.Height) > frameEdge {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
@@ -127,10 +125,7 @@ func (c *catalog) offerFrame(ctx context.Context, key string, data []byte, job i
 	if job > 0 {
 		err = receiveOriginal(ctx, tx, job, key, "received")
 	} else {
-		_, err = tx.ExecContext(ctx, cachedSmartJobs, key, key)
-		if err == nil {
-			_, err = tx.ExecContext(ctx, "UPDATE smart_originals SET state='received' WHERE state='waiting' AND thumb=?", key)
-		}
+		_, err = tx.ExecContext(ctx, frameSmartJobs, key, key)
 	}
 	if err != nil {
 		return err
@@ -144,40 +139,31 @@ func (c *catalog) offerFrame(ctx context.Context, key string, data []byte, job i
 		}
 		return err
 	}
+	if job == 0 {
+		// A freshly generated preview can satisfy an archive request. Record
+		// the handoff in the same transaction, before the cache receipt.
+		if _, err = tx.ExecContext(ctx, `INSERT INTO smart_originals(thumb,state) VALUES(?,'received')
+ ON CONFLICT(thumb) DO UPDATE SET state='received' WHERE state<>'received'`, key); err != nil {
+			return err
+		}
+	}
 	if err = tx.Commit(); err != nil {
 		return err
 	}
-	expiry := time.Now().Add(frameLifetime)
-	s.frames = append(s.frames, analysisFrame{key, data, expiry})
-	time.AfterFunc(frameLifetime, func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if len(s.frames) > 0 && !s.frames[0].expires.After(expiry) {
-			s.frames = slices.DeleteFunc(s.frames, func(f analysisFrame) bool { return !f.expires.After(expiry) })
-			wake(c.notice)
-		}
-	})
+	s.frames = append(s.frames, analysisFrame{key, data})
 	wake(s.wake)
 	return nil
 }
 
-func (c *catalog) popFrame() analysisFrame { return c.takeFrame("") }
-func (c *catalog) takeFrame(key string) analysisFrame {
+func (c *catalog) popFrame() analysisFrame {
 	s := &c.smart
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.frames) == 0 {
 		return analysisFrame{}
 	}
-	i := 0
-	if key != "" {
-		i = slices.IndexFunc(s.frames, func(f analysisFrame) bool { return f.key == key })
-		if i < 0 {
-			return analysisFrame{}
-		}
-	}
-	f := s.frames[i]
-	s.frames = slices.Delete(s.frames, i, i+1)
+	f := s.frames[0]
+	s.frames = slices.Delete(s.frames, 0, 1)
 	wake(c.notice)
 	return f
 }
@@ -193,14 +179,16 @@ func decodeAnalysisImage(raw []byte) *smartImage {
 // The perceptual hash must stay comparable with older copies, so compute
 // it from the normal cached JPEG even when a larger image is available.
 func (c *catalog) analysisInputs(key string, frame []byte, modules []string) (image, thumbnail *smartImage) {
-	if len(frame) > 0 && c.smartSettings().canAnalyzeFrames() && (slices.Contains(modules, "faces") || slices.Contains(modules, "description")) {
+	strict := c.smartSettings().HighResolution
+	visual := slices.Contains(modules, "faces") || slices.Contains(modules, "description")
+	if len(frame) > 0 && visual {
 		image = decodeAnalysisImage(frame)
 	}
-	if image == nil || slices.Contains(modules, "similar") {
+	if (!strict && visual && image == nil) || slices.Contains(modules, "similar") {
 		if raw, err := readSmartThumb(c.smart.cache, key); err == nil {
 			thumbnail = decodeAnalysisImage(raw)
 		}
-		if image == nil {
+		if !strict && image == nil {
 			image = thumbnail
 		}
 	}
