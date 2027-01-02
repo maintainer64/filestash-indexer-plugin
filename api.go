@@ -213,7 +213,7 @@ func (c *catalog) queryPage(ctx context.Context, q url.Values, scope string, liv
 		args = append(args, descriptionCutoff)
 	}
 	args = append(args, limit, offset)
-	fields := "path,kind,size,created,modified"
+	fields := "path,kind,size,created,modified,stamp"
 	projection := smartProjection(smart)
 	if projection != "" {
 		fields += ",thumb"
@@ -226,7 +226,6 @@ func (c *catalog) queryPage(ctx context.Context, q url.Values, scope string, liv
 	// Collapse before pagination, but enrich only the page. Joining every
 	// skipped file to the entire pair set makes deep scrolling expensive.
 	if live {
-		fields += ",stamp"
 		if unfiltered && !companions {
 			condition += " AND path NOT IN (SELECT video FROM pairs)"
 		}
@@ -261,6 +260,8 @@ func (c *catalog) queryPage(ctx context.Context, q url.Values, scope string, liv
 		}
 		query += sorting
 	}
+	// Resolve duration only on this page, and never across file versions.
+	query = "SELECT f.*,CASE WHEN f.kind='video' THEN coalesce((SELECT d.duration_ms FROM video_durations d WHERE d.path=f.path AND d.stamp=f.stamp),0) ELSE 0 END FROM (" + query + ") f" + sorting
 	rows, e := c.db.QueryContext(ctx, query, args...)
 	if e != nil {
 		return nil, e
@@ -270,13 +271,10 @@ func (c *catalog) queryPage(ctx context.Context, q url.Values, scope string, liv
 	for rows.Next() {
 		var v file
 		var motion, still motionFile
-		columns := []any{&v.Path, &v.Kind, &v.Size, &v.Created, &v.Modified}
+		columns := []any{&v.Path, &v.Kind, &v.Size, &v.Created, &v.Modified, &v.stamp}
 		var data string
 		if projection != "" {
 			columns = append(columns, &v.thumb)
-		}
-		if live {
-			columns = append(columns, &v.stamp)
 		}
 		var relevance float64
 		if ranked {
@@ -291,6 +289,7 @@ func (c *catalog) queryPage(ctx context.Context, q url.Values, scope string, liv
 		if projection != "" {
 			columns = append(columns, &data)
 		}
+		columns = append(columns, &v.DurationMS)
 		if e := rows.Scan(columns...); e != nil {
 			return nil, e
 		}

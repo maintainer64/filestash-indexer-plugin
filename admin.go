@@ -77,6 +77,8 @@ func (a adminAPI) handle(c *catalog, w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	switch r.URL.Path {
+	case "/v1/admin/video-durations":
+		c.durationAdmin(w, r.WithContext(ctx))
 	case "/v1/admin/smart":
 		c.smartAdmin(w, r.WithContext(ctx))
 	case "/v1/admin/places":

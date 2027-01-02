@@ -16,8 +16,9 @@ import (
 )
 
 type photoFace struct {
-	ID, Name string
-	Box      []float64
+	ID, Name  string
+	Box       []float64
+	preferred bool
 }
 
 type photoIndex struct {
@@ -97,8 +98,19 @@ func (c *rankingClient) forSnapshot(ctx context.Context, s viewSnapshot) (photoI
 	if !cfg.Faces {
 		return cfg, nil
 	}
+	// Older indexes do not have a cover table. A preference may only
+	// prioritize a face already visible to this snapshot, never add a face.
+	var hasCovers bool
+	if err := c.catalog.db.QueryRowContext(ctx, `SELECT EXISTS(
+        SELECT 1 FROM sqlite_schema WHERE type='table' AND name='smart_covers')`).Scan(&hasCovers); err != nil {
+		return photoIndex{}, err
+	}
+	preferred := "0"
+	if hasCovers {
+		preferred = "EXISTS(SELECT 1 FROM smart_covers c WHERE c.person=p.id AND c.thumb=x.thumb)"
+	}
 	rows, err := c.catalog.db.QueryContext(ctx, `
- SELECT f.path,f.stamp,p.id,p.name,b.box FROM (`+catalogSelect+`) f
+ SELECT f.path,f.stamp,p.id,p.name,b.box,`+preferred+` FROM (`+catalogSelect+`) f
  JOIN smart_faces x ON f.thumb=x.thumb JOIN smart_people p ON x.person=p.id
  JOIN smart_boxes b ON b.thumb=x.thumb AND b.n=x.n
  WHERE f.kind='photo' AND f.thumb<>'' AND p.ignored=0 AND
@@ -113,7 +125,8 @@ func (c *rankingClient) forSnapshot(ctx context.Context, s viewSnapshot) (photoI
 		var a Asset
 		var id int64
 		var name, raw string
-		if err := rows.Scan(&a.Path, &a.Stamp, &id, &name, &raw); err != nil {
+		var selected bool
+		if err := rows.Scan(&a.Path, &a.Stamp, &id, &name, &raw, &selected); err != nil {
 			return photoIndex{}, err
 		}
 		c.catalog.identify(&a)
@@ -129,7 +142,7 @@ func (c *rankingClient) forSnapshot(ctx context.Context, s viewSnapshot) (photoI
 		h[6] = h[6]&15 | 0x40
 		h[8] = h[8]&63 | 0x80
 		pid := fmt.Sprintf("%x-%x-%x-%x-%x", h[:4], h[4:6], h[6:8], h[8:10], h[10:16])
-		cfg.People[a.ID] = append(cfg.People[a.ID], photoFace{ID: pid, Name: name, Box: box})
+		cfg.People[a.ID] = append(cfg.People[a.ID], photoFace{ID: pid, Name: name, Box: box, preferred: selected})
 	}
 	return cfg, rows.Err()
 }

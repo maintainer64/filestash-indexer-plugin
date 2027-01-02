@@ -37,6 +37,11 @@ func (c *catalog) publish(ctx context.Context, files []file, old map[string]file
 			continue
 		}
 		changed = true
+		if v.Kind == "video" && v.Size > 0 && v.stamp != "" && v.stamp != prev.stamp {
+			if _, e = tx.ExecContext(ctx, queueDuration, v.Path, v.stamp); e != nil {
+				return e
+			}
+		}
 		if e = putLive(ctx, live, v); e != nil {
 			return e
 		}

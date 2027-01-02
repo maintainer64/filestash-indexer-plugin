@@ -15,6 +15,7 @@ type Asset struct {
 	Size                                  int64
 	Upload                                uploadInfo
 	indexedVideoID                        string
+	durationMS                            int32 // indexer-derived video metadata, zero when unknown
 }
 type Library interface {
 	Version(context.Context) (int64, error)

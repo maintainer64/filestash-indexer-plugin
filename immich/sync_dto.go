@@ -32,7 +32,10 @@ func (a Asset) checksumFor(u User) string {
 }
 
 func syncAsset(a Asset, u User) map[string]any {
-	var live any
+	var live, duration any
+	if a.Kind == "VIDEO" && a.durationMS > 0 {
+		duration = a.durationMS
+	}
 	if a.Upload.LiveID != "" {
 		live = a.Upload.LiveID
 	}
@@ -45,7 +48,7 @@ func syncAsset(a Asset, u User) map[string]any {
 		"checksum": a.checksumFor(u), "visibility": visibility, "isFavorite": false, "isEdited": false,
 		"fileCreatedAt": a.Created.UTC(), "fileModifiedAt": a.Modified.UTC(), "createdAt": a.Created.UTC(),
 		"localDateTime": a.Created.Local().Format("2006-01-02T15:04:05.000Z"),
-		"deletedAt":     nil, "thumbhash": nil, "duration": nil, "libraryId": nil, "stackId": nil,
+		"deletedAt":     nil, "thumbhash": nil, "duration": duration, "libraryId": nil, "stackId": nil,
 		"livePhotoVideoId": live, "width": nil, "height": nil,
 	}
 }

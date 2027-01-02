@@ -23,12 +23,16 @@ func validFaceBox(box []float64) bool {
 }
 
 // Use the same deterministic cover for the REST portrait and mobile sync.
-func betterPortrait(nextID string, nextBox []float64, prevID string, prevBox []float64) bool {
+func betterPortrait(nextID string, next photoFace, prevID string, prev photoFace) bool {
+	nextBox, prevBox := next.Box, prev.Box
 	if !validFaceBox(nextBox) {
 		return false
 	}
 	if prevID == "" || !validFaceBox(prevBox) {
 		return true
+	}
+	if next.preferred != prev.preferred {
+		return next.preferred
 	}
 	a, b := nextBox[2]*nextBox[3], prevBox[2]*prevBox[3]
 	return a > b || (a == b && nextID < prevID)
@@ -69,7 +73,7 @@ func assetPeopleDTO(a Asset, idx photoIndex) []any {
 
 type portraitSource struct {
 	asset *Asset
-	box   []float64
+	face  photoFace
 }
 
 type personSummary struct {
@@ -81,10 +85,10 @@ type personSummary struct {
 
 // Keep a small ordered fallback list in case a JPEG was evicted. Different
 // detections in one image must never cause repeated reads of that image.
-func (p *personSummary) addCover(asset *Asset, box []float64) {
-	next := portraitSource{asset, box}
+func (p *personSummary) addCover(asset *Asset, face photoFace) {
+	next := portraitSource{asset, face}
 	for i, old := range p.covers {
-		if betterPortrait(next.asset.ID, next.box, old.asset.ID, old.box) {
+		if betterPortrait(next.asset.ID, next.face, old.asset.ID, old.face) {
 			p.covers[i], next = next, old
 		}
 		if old.asset == asset {
@@ -126,7 +130,7 @@ func visiblePeople(snap viewSnapshot, idx photoIndex, onlyID string, thumbnail b
 			}
 			p.face.Box = face.Box
 			if thumbnail {
-				p.addCover(&snap.items[i], face.Box)
+				p.addCover(&snap.items[i], face)
 			}
 		}
 	}
@@ -270,7 +274,7 @@ func (v *viewServer) servePeople(w http.ResponseWriter, r *http.Request, snap vi
 			if err != nil {
 				continue
 			}
-			if portrait := cropPortrait(raw, cover.box); portrait != nil {
+			if portrait := cropPortrait(raw, cover.face.Box); portrait != nil {
 				w.Header().Set("Content-Type", "image/jpeg")
 				http.ServeContent(w, r, "portrait.jpg", time.Time{}, bytes.NewReader(portrait))
 				return true

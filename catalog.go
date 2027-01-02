@@ -36,6 +36,7 @@ type file struct {
 	Size                 int64       `json:"bytes"`
 	Created              int64       `json:"created_ms"`
 	Modified             int64       `json:"modified_ms"`
+	DurationMS           int64       `json:"duration_ms,omitempty"`
 	LiveStill            *motionFile `json:"live_still,omitempty"`
 	LiveVideo            *motionFile `json:"live_video,omitempty"`
 	LiveStamp            string      `json:"live_stamp,omitempty"`

@@ -17,6 +17,16 @@ func (c *catalog) initPeople() error {
 	_, err := c.db.Exec(`
     CREATE TABLE IF NOT EXISTS smart_boxes(
        thumb TEXT NOT NULL,n INTEGER NOT NULL,box TEXT NOT NULL,PRIMARY KEY(thumb,n));
+    CREATE TABLE IF NOT EXISTS smart_covers(
+       person INTEGER PRIMARY KEY REFERENCES smart_people(id) ON DELETE CASCADE,thumb TEXT NOT NULL);
+    -- Foreign key enforcement is connection-specific. Keep cleanup reliable
+    -- even on connections opened without PRAGMA foreign_keys.
+    CREATE TRIGGER IF NOT EXISTS smart_cover_removed AFTER DELETE ON smart_people
+    BEGIN DELETE FROM smart_covers WHERE person=OLD.id; END;
+    CREATE TRIGGER IF NOT EXISTS smart_cover_ignored AFTER UPDATE OF ignored ON smart_people
+    WHEN NEW.ignored<>0 BEGIN DELETE FROM smart_covers WHERE person=NEW.id; END;
+    CREATE TRIGGER IF NOT EXISTS smart_cover_unlinked AFTER DELETE ON smart_faces
+    BEGIN DELETE FROM smart_covers WHERE person=OLD.person AND thumb=OLD.thumb; END;
     CREATE TRIGGER IF NOT EXISTS smart_box_removed AFTER DELETE ON smart_faces
     BEGIN DELETE FROM smart_boxes WHERE thumb=OLD.thumb AND n=OLD.n; END;
     CREATE TRIGGER IF NOT EXISTS smart_box_replaced AFTER UPDATE OF n ON smart_faces WHEN OLD.n<>NEW.n
@@ -280,7 +290,7 @@ type personChange struct {
 
 func (c *catalog) editPerson(ctx context.Context, change personChange) error {
 	if change.ID <= 0 || change.ID > 1<<53-1 || (change.Name != nil && change.Action != "rename") ||
-		(change.Target != 0 && change.Action != "merge") || (change.Path != "" && change.Action != "split") {
+		(change.Target != 0 && change.Action != "merge") || (change.Path != "" && change.Action != "split" && change.Action != "cover") {
 		return badQuery
 	}
 	tx, err := c.db.BeginTx(ctx, nil)
@@ -302,6 +312,8 @@ func (c *catalog) editPerson(ctx context.Context, change personChange) error {
 		_, err = tx.ExecContext(ctx, "UPDATE smart_people SET name=? WHERE id=?", strings.TrimSpace(*change.Name), change.ID)
 	case "ignore":
 		_, err = tx.ExecContext(ctx, "UPDATE smart_people SET ignored=1,name='' WHERE id=?", change.ID)
+	case "cover":
+		err = setPersonCover(ctx, tx, change.ID, change.Path)
 	case "merge":
 		if change.Target <= 0 || change.Target > 1<<53-1 || change.Target == change.ID {
 			return badQuery
@@ -325,6 +337,16 @@ func (c *catalog) editPerson(ctx context.Context, change personChange) error {
 		if overlap {
 			return sql.ErrNoRows
 		}
+		// The target's explicit choices win. Transfer the source's name and
+		// portrait independently when either is missing on the target.
+		if _, err = tx.ExecContext(ctx, `UPDATE smart_people SET name=(SELECT name FROM smart_people WHERE id=?)
+            WHERE id=? AND name=''`, change.ID, change.Target); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO smart_covers(person,thumb)
+            SELECT ?,thumb FROM smart_covers WHERE person=? ON CONFLICT(person) DO NOTHING`, change.Target, change.ID); err != nil {
+			return err
+		}
 		if _, err = tx.ExecContext(ctx, "UPDATE smart_faces SET person=? WHERE person=?", change.Target, change.ID); err != nil {
 			return err
 		}
@@ -336,7 +358,7 @@ func (c *catalog) editPerson(ctx context.Context, change personChange) error {
 		// Resolve strictly against the current index version, without opening
 		// an original or accepting a path that is about to disappear.
 		var key string
-		if err = tx.QueryRowContext(ctx, `SELECT f.thumb FROM files f WHERE f.path=? AND `+cleanSmart("f")+`
+		if err = tx.QueryRowContext(ctx, `SELECT f.thumb FROM files f WHERE f.path=? AND `+currentPortraitPhoto()+`
           AND EXISTS(SELECT 1 FROM smart_faces WHERE person=? AND thumb=f.thumb)
           AND EXISTS(SELECT 1 FROM smart_faces WHERE person=? AND thumb<>f.thumb)`, change.Path, change.ID, change.ID).Scan(&key); err != nil {
 			return err
@@ -345,7 +367,10 @@ func (c *catalog) editPerson(ctx context.Context, change personChange) error {
 		if err = tx.QueryRowContext(ctx, "INSERT INTO smart_people DEFAULT VALUES RETURNING id").Scan(&id); err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, "UPDATE smart_faces SET person=? WHERE person=? AND thumb=?", id, change.ID, key)
+		if _, err = tx.ExecContext(ctx, "UPDATE smart_faces SET person=? WHERE person=? AND thumb=?", id, change.ID, key); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, "UPDATE smart_covers SET person=? WHERE person=? AND thumb=?", id, change.ID, key)
 	default:
 		return badQuery
 	}
@@ -356,21 +381,12 @@ func (c *catalog) editPerson(ctx context.Context, change personChange) error {
 }
 
 func (c *catalog) peopleAdmin(w http.ResponseWriter, r *http.Request) {
-	type row struct {
-		ID    int64  `json:"id"`
-		Name  string `json:"name"`
-		Count int    `json:"count"`
-	}
-	out := struct {
-		People    []row `json:"people"`
-		Truncated bool  `json:"truncated,omitempty"`
-	}{People: []row{}}
 	if !c.smartSettings().Faces {
 		if r.Method == http.MethodPost {
 			w.WriteHeader(http.StatusConflict)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(out)
+		_ = json.NewEncoder(w).Encode(peopleResponse{People: []personSummary{}})
 		return
 	}
 	ctx := r.Context()
@@ -392,34 +408,8 @@ func (c *catalog) peopleAdmin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// Keep the response inside the authenticated Filestash proxy's 2 MiB
-	// bound. Even when truncated, edits by exact ID remain possible.
-	rows, err := c.db.QueryContext(ctx, `
-        SELECT p.id,p.name,count(DISTINCT x.thumb) AS copies FROM smart_people p
-        JOIN smart_faces x ON x.person=p.id
-        WHERE p.ignored=0 AND EXISTS(SELECT 1 FROM files f WHERE f.thumb=x.thumb AND `+cleanSmart("f")+`)
-        GROUP BY p.id ORDER BY (p.name<>'') DESC,copies DESC,p.id LIMIT 10001`)
+	out, err := c.personSummaries(ctx)
 	if err != nil {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		return
-	}
-	defer rows.Close()
-	budget := (2 << 20) - 256
-	for rows.Next() {
-		var person row
-		if err = rows.Scan(&person.ID, &person.Name, &person.Count); err != nil {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-		data, _ := json.Marshal(person)
-		budget -= len(data) + 1
-		if len(out.People) >= 10000 || budget < 0 {
-			out.Truncated = true
-			break
-		}
-		out.People = append(out.People, person)
-	}
-	if rows.Err() != nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}

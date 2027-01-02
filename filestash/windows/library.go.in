@@ -51,13 +51,14 @@ type librarySmart struct {
 }
 
 type libraryFile struct {
-	Smart     *librarySmart     `json:"smart,omitempty"`
-	Path      string            `json:"path"`
-	Kind      string            `json:"kind"`
-	Size      int64             `json:"bytes"`
-	Created   int64             `json:"created_ms"`
-	Modified  int64             `json:"modified_ms"`
-	LiveVideo *libraryCompanion `json:"live_video,omitempty"`
+	DurationMS int64             `json:"duration_ms,omitempty"`
+	Smart      *librarySmart     `json:"smart,omitempty"`
+	Path       string            `json:"path"`
+	Kind       string            `json:"kind"`
+	Size       int64             `json:"bytes"`
+	Created    int64             `json:"created_ms"`
+	Modified   int64             `json:"modified_ms"`
+	LiveVideo  *libraryCompanion `json:"live_video,omitempty"`
 }
 type libraryCompanion struct {
 	Path     string `json:"path"`
@@ -288,6 +289,9 @@ func FileLibrary(ctx *App, w http.ResponseWriter, r *http.Request) {
 	var out any
 	var err error
 	switch mode {
+	case "people":
+		FileLibraryPeople(ctx, w, r)
+		return
 	case "status":
 		var status *libraryReport
 		err = libraryGet(r.Context(), "status", q, &status)

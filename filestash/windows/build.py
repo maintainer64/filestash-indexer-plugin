@@ -49,6 +49,7 @@ OVERLAY = {
     "server/pkg/session": ("device.go", "device.html", "device_test.go"),
     "server/pkg/files": (
         "library.go", "library_snapshot.go", "library_test.go",
+        "library_people.go", "library_people_test.go",
         "live_receipts.go", "live_receipts_test.go",
         "library_cleanup.go", "library_cleanup_test.go", "library_remove.go",
         "library_remove_other.go", "library_remove_windows.go",

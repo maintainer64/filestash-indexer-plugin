@@ -34,8 +34,9 @@ type syncState struct {
 }
 
 type syncEntry struct {
-	rev, seen uint64
-	upload    uploadInfo
+	rev, exifRev, seen uint64
+	upload             uploadInfo
+	durationMS         int32
 }
 
 type syncEvent struct {
@@ -162,7 +163,7 @@ type syncRemoval struct {
 type syncPlan struct {
 	profiles                        []syncEvent
 	removed                         []syncRemoval
-	changed                         []syncRevision
+	changed, exifChanged            []syncRevision
 	assetAfter, exifAfter, complete uint64
 	people, faces                   syncDelta
 	preferences                     *syncEvent
@@ -190,8 +191,8 @@ func (s *syncState) plan(req syncRequest, assets []Asset, u User, indexes ...pho
 			p.profiles = append(p.profiles, syncEvent{kind, syncProfile(u, kind), syncAck(kind, s.userRev)})
 		}
 	}
-	// Use the same revision for an asset and its EXIF data, but acknowledge
-	// them independently. A disabled entity type is skipped for this stream.
+	// Duration can arrive after the initial sync. Track the two cursors
+	// separately so this update never resends unchanged EXIF records.
 	p.assetAfter, p.exifAfter = math.MaxUint64, math.MaxUint64
 	if slices.Contains(req.Types, "AssetsV2") {
 		p.assetAfter = s.ack["AssetV2"]
@@ -199,8 +200,8 @@ func (s *syncState) plan(req syncRequest, assets []Asset, u User, indexes ...pho
 	if slices.Contains(req.Types, "AssetExifsV1") {
 		p.exifAfter = s.ack["AssetExifV1"]
 	}
-	if after := min(p.assetAfter, p.exifAfter); after != math.MaxUint64 {
-		s.track(&p, assets, after)
+	if min(p.assetAfter, p.exifAfter) != math.MaxUint64 {
+		s.track(&p, assets)
 	}
 	if len(indexes) > 0 {
 		s.trackPhotos(&p, req.Types, assets, u, indexes[0])
@@ -226,9 +227,14 @@ func (s *syncState) plan(req syncRequest, assets []Asset, u User, indexes ...pho
 
 // The catalog ID identifies a file version. A replacement is therefore a
 // removal followed by an insertion, even if the file name has not changed.
-func (s *syncState) track(p *syncPlan, assets []Asset, after uint64) {
+func (s *syncState) track(p *syncPlan, assets []Asset) {
 	if s.known == nil {
-		p.changed = make([]syncRevision, 0, len(assets))
+		if p.assetAfter != math.MaxUint64 {
+			p.changed = make([]syncRevision, 0, len(assets))
+		}
+		if p.exifAfter != math.MaxUint64 {
+			p.exifChanged = make([]syncRevision, 0, len(assets))
+		}
 		s.known = make(map[string]syncEntry, len(assets))
 		s.removed = make(map[string]uint64)
 	}
@@ -237,16 +243,24 @@ func (s *syncState) track(p *syncPlan, assets []Asset, after uint64) {
 	for i := range assets {
 		id := assets[i].ID
 		entry := s.known[id]
-		if entry.rev == 0 || entry.upload != assets[i].Upload {
-			entry.upload = assets[i].Upload
+		newVersion := entry.rev == 0 || entry.upload != assets[i].Upload
+		if newVersion || entry.durationMS != assets[i].durationMS {
 			s.seq++
 			entry.rev = s.seq
-			delete(s.removed, id)
+			entry.durationMS = assets[i].durationMS
+			if newVersion {
+				entry.exifRev = s.seq
+				entry.upload = assets[i].Upload
+				delete(s.removed, id)
+			}
 		}
 		entry.seen = marker
 		s.known[id] = entry
-		if entry.rev > after {
+		if entry.rev > p.assetAfter {
 			p.changed = append(p.changed, syncRevision{entry.rev, i})
+		}
+		if entry.exifRev > p.exifAfter {
+			p.exifChanged = append(p.exifChanged, syncRevision{entry.exifRev, i})
 		}
 	}
 	for id, entry := range s.known {
@@ -262,16 +276,14 @@ func (s *syncState) track(p *syncPlan, assets []Asset, after uint64) {
 			s.issued["AssetDeleteV1"] = max(s.issued["AssetDeleteV1"], rev)
 		}
 	}
-	if len(p.changed) > 0 {
-		slices.SortFunc(p.changed, func(a, b syncRevision) int { return cmp.Compare(a.rev, b.rev) })
-		last := p.changed[len(p.changed)-1].rev
-		if last > p.assetAfter {
-			s.issued["AssetV2"] = max(last, s.issued["AssetV2"])
-		}
-		if last > p.exifAfter {
-			s.issued["AssetExifV1"] = max(last, s.issued["AssetExifV1"])
+	issue := func(kind string, updates []syncRevision) {
+		if n := len(updates); n > 0 {
+			slices.SortFunc(updates, func(a, b syncRevision) int { return cmp.Compare(a.rev, b.rev) })
+			s.issued[kind] = max(s.issued[kind], updates[n-1].rev)
 		}
 	}
+	issue("AssetV2", p.changed)
+	issue("AssetExifV1", p.exifChanged)
 	slices.SortFunc(p.removed, func(a, b syncRemoval) int { return cmp.Compare(a.rev, b.rev) })
 }
 
@@ -291,12 +303,12 @@ func (p syncPlan) write(w http.ResponseWriter, r *http.Request, assets []Asset, 
 		}
 	}
 	for _, c := range p.changed {
-		if c.rev > p.assetAfter && !send(syncEvent{"AssetV2", syncAsset(assets[c.index], u), syncAck("AssetV2", c.rev)}) {
+		if !send(syncEvent{"AssetV2", syncAsset(assets[c.index], u), syncAck("AssetV2", c.rev)}) {
 			return
 		}
 	}
-	for _, c := range p.changed {
-		if c.rev > p.exifAfter && !send(syncEvent{"AssetExifV1", syncExif(assets[c.index]), syncAck("AssetExifV1", c.rev)}) {
+	for _, c := range p.exifChanged {
+		if !send(syncEvent{"AssetExifV1", syncExif(assets[c.index]), syncAck("AssetExifV1", c.rev)}) {
 			return
 		}
 	}
@@ -405,8 +417,8 @@ func (s *syncState) trackPhotos(p *syncPlan, types []string, assets []Asset, u U
 	// Keep that timestamp stable across retries, including a reordered list.
 	s.photoTime = max(s.photoTime+1, time.Now().UnixMilli())
 	type portrait struct {
-		name, assetID string
-		box           []float64
+		assetID string
+		face    photoFace
 	}
 	portraits := make(map[string]portrait)
 	if index.Faces && len(index.People) > 0 {
@@ -422,10 +434,10 @@ func (s *syncState) trackPhotos(p *syncPlan, types []string, assets []Asset, u U
 				if people {
 					prev, seen := portraits[face.ID]
 					if !seen {
-						prev.name = face.Name
+						prev.face.Name = face.Name
 					}
-					if betterPortrait(asset.ID, face.Box, prev.assetID, prev.box) {
-						prev.assetID, prev.box = asset.ID, face.Box
+					if betterPortrait(asset.ID, face, prev.assetID, prev.face) {
+						prev.assetID, prev.face = asset.ID, face
 					}
 					portraits[face.ID] = prev
 				}
@@ -450,10 +462,10 @@ func (s *syncState) trackPhotos(p *syncPlan, types []string, assets []Asset, u U
 				// Immich's faceAssetId references the asset-face row, not the media ID.
 				cover = photoFaceID(portrait.assetID, id)
 			}
-			signature := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%v\x00%s", u.ID, cover, syncFaceBox(portrait.box), portrait.name)))
+			signature := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%v\x00%s", u.ID, cover, syncFaceBox(portrait.face.Box), portrait.face.Name)))
 			rec := s.people.observe(s, marker, id, signature)
 			if rec.rev > s.ack[p.people.kind] {
-				p.people.changed = append(p.people.changed, syncUpdate{rec.rev, syncPerson(id, portrait.name, cover, u.ID, rec.updated)})
+				p.people.changed = append(p.people.changed, syncUpdate{rec.rev, syncPerson(id, portrait.face.Name, cover, u.ID, rec.updated)})
 			}
 		}
 		s.people.finish(s, marker, &p.people)

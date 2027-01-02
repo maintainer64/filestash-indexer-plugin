@@ -172,11 +172,13 @@ function shell(copies) {
                     <summary>Пропущенные файлы</summary>
                     <ol class="cleanup-paths"></ol>
                 </details>
+                <section data-people-shelf class="people-panel" hidden aria-label="Люди"></section>
                 <p data-caption hidden></p>
                 <div data-items></div>
                 <div data-message role="status"></div>
             </div>
         </div>
+        <dialog data-people-dialog class="people-panel" aria-labelledby="people-title"></dialog>
         <dialog data-confirm-dialog aria-labelledby="cleanup-title" aria-describedby="cleanup-warning">
             <h2 id="cleanup-title">Удалить отмеченные копии?</h2>
             <p id="cleanup-warning">Файлы будут удалены навсегда, без корзины. Отменить удаление нельзя.</p>
@@ -196,29 +198,276 @@ function divergence(paths) {
     const split = paths.map(p => p.split("/"));
     return split[0].findIndex((part, i) => split.some(row => row[i] !== part));
 }
+function validBox(box) {
+    if (!Array.isArray(box) || box.length !== 4 || !box.every(Number.isFinite)) return false;
+    const [x, y, w, h] = box;
+    return x >= 0 && y >= 0 && w > 0 && h > 0 && x + w <= 1.00001 && y + h <= 1.00001;
+}
 // These coordinates refer to the decoded thumbnail, not its CSS crop.
 // Reuse the loaded image. List mode and missing thumbnails stay text-only.
-function facePortrait(image, box) {
-    if (!image?.naturalWidth || !image.naturalHeight || !Array.isArray(box) ||
-        box.length !== 4 || !box.every(Number.isFinite)) return null;
+function facePortrait(image, box, edge = 64) {
+    if (!image?.naturalWidth || !image.naturalHeight || !validBox(box)) return null;
     const [x, y, w, h] = box;
-    if (x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > 1.00001 || y + h > 1.00001) return null;
     const width = image.naturalWidth, height = image.naturalHeight;
     if (w * width < 1 || h * height < 1) return null;
     const side = Math.min(width, height, Math.max(w * width, h * height) * 1.35);
     const left = Math.max(0, Math.min(width - side, (x + w / 2) * width - side / 2));
     const top = Math.max(0, Math.min(height - side, (y + h / 2) * height - side / 2));
     const canvas = el("canvas");
-    canvas.width = canvas.height = 64;
+    canvas.width = canvas.height = edge;
     canvas.setAttribute("aria-hidden", "true");
     const context = canvas.getContext("2d");
     if (!context) return null;
     try {
-        context.drawImage(image, left, top, side, side, 0, 0, 64, 64);
+        context.drawImage(image, left, top, side, side, 0, 0, edge, edge);
         return canvas;
     } catch {
         return null;
     }
+}
+
+// The directory belongs to the entire library. Folder, date and search
+// constraints apply to the photos below it, including the cover picker.
+function peopleGallery(find, select, denied) {
+    const shelf = find("people-shelf"), dialog = find("people-dialog");
+    let directory, signal, selected, sending = false;
+    const portraits = new WeakMap();
+    const observer = new IntersectionObserver(entries => {
+        for (const {isIntersecting, target} of entries) {
+            if (!isIntersecting || !target.isConnected) continue;
+            observer.unobserve(target);
+            const {cover, box} = portraits.get(target);
+            const image = new Image();
+            image.decoding = "async";
+            image.onload = () => {
+                if (!target.isConnected) return;
+                const canvas = facePortrait(image, box, 160);
+                if (canvas) target.replaceChildren(canvas);
+            };
+            image.src = toHref("/api/files/cat?path=") + encodeURIComponent("/" + cover) + "&thumbnail=true";
+        }
+    });
+    function clear(node) {
+        for (const avatar of node.querySelectorAll(".person-avatar")) observer.unobserve(avatar);
+        node.replaceChildren();
+    }
+    function action(text, handler) {
+        const button = el("button", text);
+        button.type = "button";
+        button.onclick = handler;
+        return button;
+    }
+    function card(group, pick) {
+        const node = pick ? action("", () => pick(group)) : el("div");
+        node.className = "person-card";
+        node.title = group.name || "Без имени";
+        const avatar = el("span", [...(group.name || "")][0] || "?");
+        avatar.className = "person-avatar";
+        avatar.setAttribute("aria-hidden", "true");
+        if (group.cover && group.cover === cleanFolder(group.cover) && !group.cover.includes("\\") && validBox(group.box)) {
+            portraits.set(avatar, group);
+            observer.observe(avatar);
+        }
+        node.append(avatar, el("bdi", node.title));
+        if (Number.isSafeInteger(group.count)) node.append(el("small", fmt(group.count) + " фото"));
+        return node;
+    }
+    function picker(node, pick, exclude) {
+        const search = el("input"), grid = el("div"), pages = el("div");
+        pages.className = "people-actions";
+        search.type = "search";
+        search.placeholder = "Найти по имени";
+        search.setAttribute("aria-label", search.placeholder);
+        grid.className = "people-grid";
+        search.oninput = () => {
+            const query = search.value.trim().toLowerCase();
+            const matches = directory.people.filter(group =>
+                group.id !== exclude && (group.name || "").toLowerCase().includes(query));
+            // Bound the number of canvases even on very large libraries.
+            const limit = 36;
+            function show(offset) {
+                clear(grid);
+                grid.scrollTop = 0;
+                pages.replaceChildren();
+                if (!matches.length) grid.append(el("small", "Нет совпадений"));
+                for (const group of matches.slice(offset, offset + limit)) grid.append(card(group, pick));
+                if (offset) pages.append(action("Назад", () => show(offset - limit)));
+                if (offset + limit < matches.length) pages.append(action("Дальше", () => show(offset + limit)));
+                pages.hidden = !pages.childElementCount;
+            }
+            show(0);
+        };
+        node.append(search, grid, pages);
+        if (directory.truncated) node.append(el("small", "Показана часть групп. Выберите нужное лицо на фото в ленте «Люди» ниже."));
+        search.oninput();
+    }
+    function modal(title, content, accept, input) {
+        clear(dialog);
+        const heading = el("h2", title), error = el("p"), controls = el("div"), form = el("form");
+        heading.id = "people-title";
+        controls.className = "people-actions";
+        error.setAttribute("role", "alert");
+        const cancel = action("Отмена", () => dialog.close());
+        controls.append(cancel);
+        if (accept) {
+            const save = el("button", accept);
+            save.type = "submit";
+            controls.append(save);
+        }
+        form.onsubmit = async event => {
+            event.preventDefault();
+            if (!input || sending || signal.aborted) return;
+            const body = input();
+            if (body.action === "rename" && [...body.name].length > 64) {
+                error.textContent = "Имя может содержать до 64 символов.";
+                return;
+            }
+            const current = signal;
+            sending = true;
+            error.textContent = "";
+            form.inert = true;
+            form.setAttribute("aria-busy", "true");
+            try {
+                const res = await fetch(toHref("/api/files/library/people"), {
+                    method: "POST", body: JSON.stringify(body), signal: current,
+                    credentials: "same-origin", cache: "no-store", redirect: "error",
+                    headers: { "X-Requested-With":"XmlHttpRequest", "Content-Type":"application/json" },
+                });
+                if (!res.ok) throw new Error(String(res.status));
+                const data = await res.json();
+                if (current.aborted) return;
+                directory = readPeople(data);
+                dialog.close();
+                select(directory.people.find(group => group.id === (body.target || body.id)) ||
+                    { id:body.target || body.id, name:body.name });
+            } catch (e) {
+                if (current.aborted) return;
+                if (["401","403"].includes(e.message)) return denied(e);
+                if (["400","404","409","422"].includes(e.message)) {
+                    error.textContent = body.action === "merge" ?
+                        "Группы не объединены. Нельзя объединять лица с одного кадра или из разных версий распознавания. Обновите список и проверьте выбор." :
+                        "Изменение отклонено. Проверьте выбор и обновите список.";
+                } else error.textContent = "Не удалось подтвердить сохранение. Обновите список перед повторной попыткой.";
+            } finally {
+                form.inert = false;
+                form.removeAttribute("aria-busy");
+                sending = false;
+            }
+        };
+        form.append(heading, content, error, controls);
+        dialog.append(form);
+        if (!dialog.open) dialog.showModal();
+        (content.querySelector("input") || cancel).focus();
+    }
+    function rename(group) {
+        const content = el("div"), name = el("input");
+        name.type = "text";
+        name.value = group.name || "";
+        name.setAttribute("aria-label", "Имя");
+        name.placeholder = "Имя";
+        content.append(card(group), name, el("small", "До 64 символов. Чтобы убрать имя, оставьте поле пустым."));
+        modal("Имя человека", content, "Сохранить", () => ({action:"rename", id:group.id, name:name.value.trim()}));
+        name.select();
+    }
+    function merge(source) {
+        const content = el("div");
+        picker(content, target => {
+            const review = el("div"), pair = el("div");
+            pair.className = "people-pair";
+            const origin = card(source), destination = card(target);
+            origin.prepend(el("strong", "Из группы"));
+            destination.prepend(el("strong", "В группу"));
+            pair.append(origin, el("span", "→"), destination);
+            review.append(pair, el("p", "Сохранится группа справа. Объединение затронет всех пользователей. Файлы останутся на месте. Автоматической отмены нет."),
+                action("Выбрать другую группу", () => merge(source)));
+            modal("Объединить группы?", review, "Объединить", () => ({action:"merge", id:source.id, target:target.id}));
+        }, source.id);
+        modal("В какую группу перенести фотографии?", content);
+    }
+    function profile(group) {
+        clear(shelf);
+        const controls = el("div");
+        controls.className = "people-actions";
+        controls.append(action("Все люди", () => select(null)), action(group.name ? "Переименовать" : "Дать имя", () => rename(group)));
+        if (directory.people.some(other => other.id !== group.id))
+            controls.append(action("Объединить…", () => merge(group)));
+        shelf.append(card(group), controls, el("small", "Имя и обложка общие для всех пользователей." +
+            (validBox(group.box) ? " Для смены обложки выберите «На обложку» под нужным снимком." : "")));
+    }
+    function readPeople(data) {
+        if (!Array.isArray(data?.people)) throw new Error("invalid directory");
+        return {people:data.people.filter(group => Number.isSafeInteger(group?.id) && group.id > 0),
+            truncated:Boolean(data.truncated)};
+    }
+    function reset(forget) {
+        if (dialog.open) dialog.close();
+        clear(dialog);
+        clear(shelf);
+        shelf.hidden = true;
+        selected = null;
+        if (forget) directory = null;
+    }
+    dialog.oncancel = event => { if (sending) event.preventDefault(); };
+    dialog.onclose = () => { if (!dialog.open) clear(dialog); };
+    onDestroy(() => { observer.disconnect(); reset(true); });
+    return {
+        reset,
+        async show(id, current) {
+            signal = current;
+            shelf.hidden = false;
+            shelf.textContent = "Загрузка групп…";
+            try {
+                if (!directory) {
+                    const data = await api({mode:"people"}, current);
+                    if (current.aborted) return;
+                    directory = readPeople(data);
+                }
+                clear(shelf);
+                if (id) {
+                    selected = directory.people.find(group => group.id === Number(id));
+                    if (selected) profile(selected);
+                    else shelf.append(action("Все люди", () => select(null)),
+                        el("small", "Этой группы нет в галерее. Доступен только просмотр фотографий."));
+                } else if (directory.people.length) {
+                    shelf.append(el("h2", "Люди во всей библиотеке"));
+                    picker(shelf, select);
+                } else shelf.textContent = "Групп пока нет.";
+            } catch (e) {
+                if (current.aborted) return;
+                if (e.message === "401") return denied(e);
+                // The directory requires edit access. Keep the read-only feed available.
+                if (e.message === "403") shelf.hidden = true;
+                else shelf.textContent = "Не удалось загрузить группы. Фотографии с людьми доступны ниже.";
+            }
+        },
+        addCover(strip, person, path) {
+            if (person.id !== selected?.id || !validBox(person.box)) return;
+            const button = action("На обложку", () => {
+                if (!directory || signal.aborted) return;
+                const content = el("div");
+                content.append(card({...person, cover:path}), el("p", path));
+                modal("Сменить обложку?", content, "Сохранить", () => ({action:"cover", id:person.id, path}));
+            });
+            if (selected.cover === path) {
+                button.disabled = true;
+                button.textContent = "Обложка";
+            }
+            strip.append(button);
+        },
+    };
+}
+
+function addDuration(item, file) {
+    if (file.kind !== "video" || !Number.isFinite(file.duration_ms) || file.duration_ms <= 0) return;
+    const total = Math.max(1, Math.round(file.duration_ms / 1000));
+    const parts = [Math.floor(total / 60) % 60, total % 60];
+    if (total >= 3600) parts.unshift(Math.floor(total / 3600));
+    const badge = el("span", parts.map((value, i) => i ? String(value).padStart(2, "0") : value).join(":"));
+    badge.className = "library-duration";
+    badge.title = "Длительность видео";
+    const label = item.querySelector(".view-list .file-details > span");
+    if (label) label.prepend(badge);
+    else item.querySelector(".component_thing").append(badge);
 }
 
 function entry(path, bytes, date, view, differing = null) {
@@ -474,7 +723,7 @@ export function renderLibrary(render) {
     const saved = resume && history.state?.libraryVisit === resume.id && resume.url === location.href ? resume : null;
     resume = null;
     let view = copies ? settingsGet({view:"list"}, "duplicates").view : settingsGet({view:config("default_view","grid")}, "filespage").view;
-    let request, debounce, poll, report, data;
+    let request, debounce, poll, report, data, directoryReady;
     const searchButton = find("search");
     const term = el("input");
     term.type = "search";
@@ -529,6 +778,17 @@ export function renderLibrary(render) {
     }
     const unnamedPerson = "Человек";
     let selectedPerson;
+    const gallery = copies ? null : peopleGallery(find, group => {
+        const next = {...filters};
+        delete next.person_name;
+        delete next.person;
+        selectedPerson = null;
+        if (group) {
+            next.person = String(group.id);
+            selectedPerson = { id:next.person, label:group.name || unnamedPerson };
+        }
+        filterPhotos(next);
+    }, failed);
     function labelFilter(clear, label, portrait) {
         clear.replaceChildren(label + " ×");
         if (portrait) clear.prepend(portrait);
@@ -590,6 +850,7 @@ export function renderLibrary(render) {
             const button = addChip("person", id, name);
             button.className = "library-person";
             faces.push({button, box:person.box});
+            if (portraits && filters.person === id) gallery.addCover(portraits, person, file.path);
             // A link contains only the group ID. Recover its name from an allowed result.
             if (filters.person === id && !selectedPerson) {
                 selectedPerson = { id, label:name };
@@ -834,6 +1095,7 @@ export function renderLibrary(render) {
                 }
                 const date = sort === "modified" ? file.modified_ms : file.created_ms;
                 const item = entry(file.path, file.bytes, date, view);
+                addDuration(item, file);
                 if (file.live_video) live.attach(item, file);
                 addMetadata(item, file);
                 section.append(item);
@@ -867,6 +1129,8 @@ export function renderLibrary(render) {
         clearTimeout(poll);
         const denied = ["401","403"].includes(error.message);
         if (denied) {
+            request.abort();
+            gallery?.reset(true);
             clearResults();
             resume = null;
             find("report").textContent = "";
@@ -877,6 +1141,8 @@ export function renderLibrary(render) {
         }
         if (error.message === "409") {
             // A changed folder selection can invalidate every previous row.
+            request.abort();
+            gallery?.reset(true);
             clearResults();
             resume = null;
             find("report").textContent = "";
@@ -933,7 +1199,7 @@ export function renderLibrary(render) {
                 ...(kind === "people" ? {kind:"photo", people:1} : {kind}), ...dateBounds(period), ...filters};
         message.replaceChildren(createElement('<component-icon name="loading"></component-icon>'));
         try {
-            const batch = await api(payload, signal);
+            const [batch] = await Promise.all([api(payload, signal), directoryReady]);
             if (signal.aborted) return;
             if (!Array.isArray(batch.items) || (batch.more && !(batch.next_offset > offset))) throw new Error("invalid batch");
             if (copies) {
@@ -977,6 +1243,7 @@ export function renderLibrary(render) {
         report = null;
         find("report").textContent = "";
         snapshot = "";
+        gallery?.reset(kind !== "people");
         clearResults();
         sync();
         items.classList.toggle("tiles", view === "grid");
@@ -996,6 +1263,8 @@ export function renderLibrary(render) {
             }
             schedule(signal);
             if (!s) {message.textContent = "Список появится автоматически.";return;}
+            // Fetch the directory and the first photo batch concurrently.
+            directoryReady = kind === "people" ? gallery.show(filters.person, signal) : null;
             busy = false;
             if (saved && saved.indexed === s.indexed_ms && saved.blocks.length) {
                 snapshot = saved.snapshot;
@@ -1066,7 +1335,7 @@ export function renderLibrary(render) {
         else if (term.value) {term.value = "";load();}
     };
     page.onkeydown = e => {
-        if (e.key !== "Escape" || live.stop()) return;
+        if (e.key !== "Escape" || e.target.closest("dialog, .people-panel") || live.stop()) return;
         if (!dates.hidden) {
             showDates(false);
             periodButton.focus();
@@ -1083,7 +1352,7 @@ export function renderLibrary(render) {
     find("feed").onclick = () => {if (copies) navigate(toLibrary(folder, false));};
     find("copies").onclick = () => {if (!copies) navigate(toLibrary(folder, true));};
     const cleanup = copies ? duplicateCleanup(find, items, () => snapshot, load) : null;
-    if (!copies) find("refresh").onclick = () => load();
+    if (!copies) find("refresh").onclick = () => { gallery.reset(true); load(); };
     find("all").onclick = () => navigate(toLibrary("", false));
     find("direction").onclick = () => {asc = !asc; load();};
     find("deep").onclick = () => {deep = !deep; load();};

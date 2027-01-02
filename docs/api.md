@@ -158,3 +158,13 @@ After installation, enable `description` in the saved configuration. Set `manual
 Administrators can list counts with `GET /v1/admin/places` or `GET /v1/admin/people`. The latter supports POST with an `id` and an `action` of `rename` (add `name`), `merge` (add `target`), `split` (add `path`), or `ignore`. These actions edit catalog labels only.
 
 The Windows worker submits version-bound receipts to `POST /v1/thumbnails/exif` using the service credential. A `cached` event for an interactive cache write carries a versioned `key` and no job ID in the thumbnail acknowledgement array. Never expose the service API to the browser.
+
+## Video durations
+
+For a known video length, `GET /v1/files` returns a positive `duration_ms` in milliseconds. Missing lengths are omitted. New or replaced videos are probed in the background. MOV, MP4, M4V, 3GP, MKV and WebM are supported when the container has timing metadata within the read budget. Each duration probe reads at most 512 KiB in 256 calls. An absent or invalid duration is remembered. Serving a timeline never launches a probe.
+
+An upgrade leaves old videos alone. To process existing videos, POST `{"action":"backfill"}` as JSON to the loopback-only `/v1/admin/video-durations` with the indexer admin Bearer token. GET on the same route reports `total`, `pending`, `ready` and `unknown`. The difference between the total and those three counts is the unqueued backlog. The job uses the existing serial metadata worker, sleeps 75 ms between queued files and records progress in SQLite. Repeating it skips completed versions. An inaccessible or changing file may remain pending until a new file event or restart.
+
+## Shared portrait changes on Windows
+
+The signed-in Filestash library exposes `GET /api/files/library?mode=people` and `POST /api/files/library/people`. The response contains `people` and optional `truncated`. Each group has a numeric `id`, `name`, `count`, relative photo path `cover` and normalized `box` with x, y, width and height. Use the same-origin library UI. These calls require a full-library editable cookie session, the Filestash request header and HTTPS. Writes check the origin, the root and the selected groups. The proxy accepts only `rename` with `name`, `cover` with `path` and `merge` with `target`. The source group is `id`. All edits are shared. The indexer and its admin credential remain private. Mobile clients, shared links and MCP cannot write through these routes.

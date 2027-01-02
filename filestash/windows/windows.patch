@@ -1013,11 +1013,12 @@ index 95e346d432309220194ce5baabd0c84f3c5cb62c..5755bece9605253350fd67136a3d7bba
  	router.HandleFunc("/auth/{service}", NewMiddlewareChain(session.SessionOAuthBackend, middlewares)).Methods("GET")
  	router.HandleFunc("/auth/", NewMiddlewareChain(session.SessionAuthMiddleware, middlewares)).Methods("GET", "POST")
  
-@@ -69,6 +77,8 @@ func Build(r *mux.Router) {
+@@ -69,6 +77,9 @@ func Build(r *mux.Router) {
  	router.HandleFunc("/unzip", NewMiddlewareChain(files.FileExtract, middlewares)).Methods("POST")
  	router.HandleFunc("/cat", NewMiddlewareChain(files.FileSave, middlewares)).Methods("POST", "PATCH")
  	router.HandleFunc("/save", NewMiddlewareChain(files.FileSave, middlewares)).Methods("POST", "PATCH", "HEAD", "OPTIONS")
 +	router.HandleFunc("/library", NewMiddlewareChain(files.FileLibrary, middlewares)).Methods("GET")
++	router.HandleFunc("/library/people", NewMiddlewareChain(files.FileLibraryPeople, middlewares)).Methods("POST")
 +	router.HandleFunc("/library/cleanup", NewMiddlewareChain(files.FileLibraryCleanup, middlewares)).Methods("GET", "POST")
  	router.HandleFunc("/ls", NewMiddlewareChain(files.FileLs, middlewares)).Methods("GET")
  	router.HandleFunc("/mv", NewMiddlewareChain(files.FileMv, middlewares)).Methods("POST")

@@ -1,0 +1,200 @@
+// Filestash Windows library. AGPL-3.0.
+package files
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"io"
+	"io/fs"
+	"mime"
+	"net/http"
+	"os"
+	"path"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	. "github.com/mickael-kerjean/filestash/server/pkg/core"
+	"github.com/mickael-kerjean/filestash/server/pkg/deployment"
+	. "github.com/mickael-kerjean/filestash/server/pkg/kernel"
+	. "github.com/mickael-kerjean/filestash/server/pkg/utils"
+)
+
+type libraryPortrait struct {
+	ID    int64       `json:"id"`
+	Name  string      `json:"name"`
+	Count int         `json:"count"`
+	Cover string      `json:"cover,omitempty"`
+	Box   *[4]float64 `json:"box,omitempty"`
+}
+type libraryPeople struct {
+	People    []libraryPortrait `json:"people"`
+	Truncated bool              `json:"truncated,omitempty"`
+}
+type portraitChange struct {
+	ID     int64   `json:"id"`
+	Action string  `json:"action"`
+	Name   *string `json:"name,omitempty"`
+	Target int64   `json:"target,omitempty"`
+	Path   string  `json:"path,omitempty"`
+}
+
+func (v portraitChange) valid() bool {
+	if v.ID <= 0 || v.ID > 1<<53-1 {
+		return false
+	}
+	switch v.Action {
+	case "rename":
+		return v.Target == 0 && v.Path == "" && v.Name != nil && utf8.RuneCountInString(*v.Name) <= 64 && strings.IndexFunc(*v.Name, unicode.IsControl) < 0
+	case "cover":
+		return v.Target == 0 && v.Name == nil && len(v.Path) <= 4096 && validPortraitPath(v.Path)
+	case "merge":
+		return v.Name == nil && v.Path == "" && v.Target > 0 && v.Target <= 1<<53-1 && v.Target != v.ID
+	}
+	return false
+}
+func validPortraitPath(p string) bool {
+	return p != "." && fs.ValidPath(p) && !strings.ContainsAny(p, "\\:\x00\r\n")
+}
+
+// A full-library session can manage groups. Check the same authorization hooks
+// used for a file, without issuing a filesystem stat for every group in a grid.
+func portraitAllowed(app *App, p string) bool {
+	if !validPortraitPath(p) {
+		return false
+	}
+	name, err := PathBuilder(app, "/"+p)
+	if err != nil || name != "/"+p {
+		return false
+	}
+	for _, h := range Hooks.Get.AuthorisationMiddleware() {
+		if h.Ls(app, EnforceDirectory(path.Dir(name))) != nil || h.Stat(app, name) != nil || h.Cat(app, name) != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// Fixed loopback route. Never forward a browser path, cookie or raw body to
+// an admin endpoint. Bind reads and mutations to the configured storage root.
+func portraitRequest(app *App, r *http.Request, rootID, secret string, change *portraitChange) (libraryPeople, int) {
+	var result libraryPeople
+	method := http.MethodGet
+	var body []byte
+	if change != nil {
+		method = http.MethodPost
+		body, _ = json.Marshal(change)
+	}
+	req, err := http.NewRequestWithContext(r.Context(), method, "http://127.0.0.1:8335/v1/admin/people", bytes.NewReader(body))
+	if err != nil {
+		return result, 503
+	}
+	req.Header.Set("X-Indexer-Root-SHA256", rootID)
+	req.Header.Set("Authorization", "Bearer "+secret)
+	if change != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	res, err := libraryHTTP.Do(req)
+	if err != nil {
+		return result, 503
+	}
+	defer res.Body.Close()
+	if res.StatusCode == 400 || res.StatusCode == 409 || res.StatusCode == 422 {
+		return result, res.StatusCode
+	}
+	if res.StatusCode != 200 || res.Header.Get("X-Indexer-Root-SHA256") != rootID {
+		return result, 503
+	}
+	raw, err := io.ReadAll(io.LimitReader(res.Body, (2<<20)+1))
+	if err != nil || len(raw) > 2<<20 || bytes.Contains(raw, []byte(secret)) || json.Unmarshal(raw, &result) != nil || result.People == nil {
+		return result, 502
+	}
+	allowed := result.People[:0]
+	for _, p := range result.People {
+		if p.ID > 0 && p.Count > 0 && p.Box != nil && portraitAllowed(app, p.Cover) {
+			allowed = append(allowed, p)
+		}
+	}
+	result.People = allowed
+	return result, 200
+}
+
+func FileLibraryPeople(app *App, w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	root, _ := cleanupSession(app, r)
+	if root == nil {
+		w.WriteHeader(403)
+		return
+	}
+	var op portraitChange
+	switch r.Method {
+	case "GET":
+		if r.URL.Query().Get("mode") != "people" {
+			w.WriteHeader(400)
+			return
+		}
+	case "POST":
+		content, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if err != nil || content != "application/json" {
+			w.WriteHeader(415)
+			return
+		}
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<10))
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.DisallowUnknownFields()
+		if r.URL.RawQuery != "" || err != nil || !utf8.Valid(raw) || dec.Decode(&op) != nil || dec.Decode(new(any)) != io.EOF || !op.valid() {
+			w.WriteHeader(400)
+			return
+		}
+		if op.Action == "cover" && libraryStat(app, op.Path) == nil {
+			w.WriteHeader(409)
+			return
+		}
+	default:
+		w.WriteHeader(405)
+		return
+	}
+	key, err := os.ReadFile(deployment.KeyFile("indexer-admin.token"))
+	secret := strings.TrimSpace(string(key))
+	if err != nil || len(secret) < 32 || len(secret) > 256 || strings.ContainsAny(secret, " \r\n\t") {
+		w.WriteHeader(503)
+		return
+	}
+	rootID := fmt.Sprintf("%x", sha256.Sum256([]byte(root.Name())))
+	out, status := portraitRequest(app, r, rootID, secret, nil)
+	if status != 200 {
+		w.WriteHeader(status)
+		return
+	}
+	if r.Method == "POST" {
+		visible, target := false, op.Target == 0
+		for _, p := range out.People {
+			if p.ID == op.ID || p.ID == op.Target {
+				if libraryStat(app, p.Cover) == nil {
+					w.WriteHeader(409)
+					return
+				}
+				if p.ID == op.ID {
+					visible = true
+				} else {
+					target = true
+				}
+			}
+		}
+		if !visible || !target {
+			w.WriteHeader(409)
+			return
+		}
+		out, status = portraitRequest(app, r, rootID, secret, &op)
+		if status != 200 {
+			w.WriteHeader(status)
+			return
+		}
+	}
+	_ = json.NewEncoder(w).Encode(out)
+}

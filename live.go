@@ -38,7 +38,7 @@ func (c *catalog) initLive() error {
 	if err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='live_parts')").Scan(&exists); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(`
+	if _, err = tx.Exec(durationSchema + `
  CREATE TABLE IF NOT EXISTS live_parts(
  path TEXT PRIMARY KEY, stamp TEXT NOT NULL, folder TEXT NOT NULL, movie INTEGER NOT NULL, content TEXT);
  CREATE INDEX IF NOT EXISTS live_pending ON live_parts(movie) WHERE content IS NULL AND stamp<>'';
@@ -133,6 +133,9 @@ func (c *catalog) probeLive(j *liveJob) bool {
 		return false
 	}
 	j.id = liveContentID(f, j.Size, path.Ext(j.Path))
+	if strings.EqualFold(path.Ext(j.Path), ".mov") {
+		j.DurationMS = videoDurationMS(f, j.Size, path.Ext(j.Path))
+	}
 	return stable(f, &j.file, st)
 }
 
@@ -146,6 +149,11 @@ func (c *catalog) saveLive(ctx context.Context, jobs []liveJob) error {
 	}
 	defer tx.Rollback()
 	for _, j := range jobs {
+		if strings.EqualFold(path.Ext(j.Path), ".mov") {
+			if _, err = tx.ExecContext(ctx, finishDuration, j.DurationMS, j.Path, j.stamp); err != nil {
+				return err
+			}
+		}
 		if _, err = tx.ExecContext(ctx, `UPDATE live_parts SET content=? WHERE path=? AND stamp=? AND content IS NULL`, j.id, j.Path, j.stamp); err != nil {
 			return err
 		}
@@ -199,8 +207,12 @@ func (c *catalog) liveWorker(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-c.live:
-			if err := c.scanLive(ctx, 30*time.Millisecond); err != nil && ctx.Err() == nil {
-				log.Print("Live Photo index update failed; retaining pending metadata")
+			err := c.scanLive(ctx, 30*time.Millisecond)
+			if err == nil {
+				err = c.scanDurations(ctx, 75*time.Millisecond)
+			}
+			if err != nil && ctx.Err() == nil {
+				log.Print("media metadata update failed; retaining pending metadata")
 				select {
 				case <-ctx.Done():
 					return

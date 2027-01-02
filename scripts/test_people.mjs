@@ -1,0 +1,162 @@
+// Optional browser smoke test. Run with playwright-core and CHROME_PATH set.
+// Uses an isolated context and intercepts all requests. No Filestash login needed.
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+const { chromium } = await import(process.env.PLAYWRIGHT_CORE || "playwright-core");
+const read = file => readFileSync(new URL("../filestash/windows/" + file, import.meta.url), "utf8");
+const js = read("library.js").replace(/^import .*$/gm, "").replace(/^export /gm, "").replaceAll("import.meta.url", "''");
+const stubs = `
+    const createElement = html => {
+        const template = document.createElement("template");
+        template.innerHTML = html.trim();
+        return template.content.firstElementChild;
+    };
+    const toolbarIcons = () => ({}), config = (_, fallback) => fallback, settingsGet = x => x;
+    const toHref = path => path, gridSize = () => 2, onDestroy = () => {}, setState = () => {};
+    const createLink = () => ({}), livePhotos = () => ({stop() {}});
+    const createThing = ({view}) => {
+        const a = createElement('<a class="component_thing" target="_blank" href="/view"><span class="file-details"><span>file</span></span></a>');
+        a.classList.add("view-" + view);
+        return a;
+    };
+`;
+const style = `
+    body {margin:0;font:16px sans-serif;--color:#222;--bg-color:white;--border:#eee;--light:#666}
+    .library {height:100vh;overflow:auto}
+    .component_submenu, .component_submenu .action {display:flex;flex-wrap:wrap}
+    .component_dropdown {display:none}
+    .component_thing {display:block;position:relative;height:60px}
+`;
+const browser = await chromium.launch({executablePath:process.env.CHROME_PATH});
+try {
+    const page = await browser.newPage({viewport:{width:375, height:760}});
+    page.setDefaultTimeout(4000);
+    const errors = [], posts = [], thumbs = [], requests = [];
+    page.on("pageerror", e => errors.push(e.message));
+    const box = [.1, .1, .2, .3];
+    let people = Array.from({length:50}, (_, i) => ({
+        id:i+1, count:2, name:["Аня", "Лена"][i] || "", cover:"test/a #" + i + ".jpg", box,
+    }));
+    let disabled = false, gets = 0, reject = false, readOnly = false;
+    await page.route("**/*", route => {
+        const request = route.request(), url = new URL(request.url()), q = url.searchParams;
+        if (url.pathname === "/library") return route.fulfill({contentType:"text/html", body:"<!doctype html><body></body>"});
+        if (url.pathname === "/api/files/cat" && q.get("thumbnail") === "true") {
+            thumbs.push(q.get("path"));
+            return route.fulfill({contentType:"image/svg+xml", body:'<svg width="256" height="192" xmlns="http://www.w3.org/2000/svg"><rect width="256" height="192" fill="teal"/></svg>'});
+        }
+        if (request.headers()["x-requested-with"] !== "XmlHttpRequest") errors.push("bad header");
+        if (q.get("mode") === "status") return route.fulfill({json:{
+            files:10, completed_ms:100000, smart_filters:{person:!disabled, description:true},
+        }});
+        if (q.get("mode") === "people") {
+            gets++;
+            if (readOnly) return route.fulfill({status:403, json:{}});
+            return route.fulfill({json:{people,truncated:true}});
+        }
+        if (q.get("mode") === "files") {
+            requests.push(Object.fromEntries(q));
+            if (q.get("kind") === "video") return route.fulfill({json:{items:[250,125000,3601000,0].map(
+                (duration_ms,i) => ({kind:"video",path:i+".mp4",bytes:1,duration_ms})
+            )}});
+            const face = people.find(group => group.id === Number(q.get("person"))) || people[0];
+            return route.fulfill({json:{items:[face.cover,"test/new.jpg"].map(path => ({
+                path,bytes:1,kind:"photo",smart:{people:[face]},
+            }))}});
+        }
+        if (url.pathname === "/api/files/library/people" && request.method() === "POST") {
+            if (request.headers()["content-type"] !== "application/json") errors.push("bad type");
+            const body = request.postDataJSON();
+            if (reject) return route.fulfill({status:409, json:{}});
+            posts.push(body);
+            const source = people.find(group => group.id === body.id);
+            if (body.action === "rename") source.name = body.name;
+            if (body.action === "cover") source.cover = body.path;
+            if (body.action === "merge") people = people.filter(group => group.id !== body.id);
+            return route.fulfill({json:{people}});
+        }
+        errors.push("unexpected request " + url.pathname);
+        return route.abort();
+    });
+    await page.goto("https://filestash.test/library#q=sea");
+    await page.addStyleTag({content:style + read("library.css")});
+    await page.addScriptTag({content:stubs + js + "\nrenderLibrary(node => document.body.append(node));"});
+    const shelf = page.locator("[data-people-shelf]"), modal = page.locator("[data-people-dialog]");
+    const button = (scope, name) => scope.getByRole("button",{name, exact:true});
+    const click = async (scope, name) => button(scope, name).click();
+    await page.waitForSelector(".library-entry");
+    assert.equal(gets, 0);
+    await page.click('[data-kind="people"]');
+    await shelf.locator(".person-card canvas").first().waitFor();
+    assert.ok(thumbs.includes("/test/a #0.jpg"));
+    assert.ok(thumbs.length < people.length, "offscreen portraits loaded");
+    await shelf.getByText("Показана часть", {exact:false}).waitFor();
+    await shelf.getByRole("searchbox").fill("АНЯ");
+    assert.equal(await shelf.locator(".person-card").count(), 1);
+    await shelf.locator(".person-card").click();
+    await page.waitForSelector(".library-entry");
+    assert.equal(requests.at(-1).person, "1");
+    assert.equal(requests.at(-1).q, "sea");
+    assert.equal(requests.at(-1).people, "1");
+    assert.equal(await page.locator(".component_thing").first().getAttribute("target"), "_blank");
+    await click(shelf, "Переименовать");
+    await modal.getByRole("textbox").fill("🌱".repeat(65));
+    await click(modal, "Сохранить");
+    assert.match(await modal.getByRole("alert").textContent(), /64 символов/);
+    assert.equal(posts.length, 0);
+    const name = "<b>Новое имя</b>";
+    await modal.getByRole("textbox").fill(name);
+    await click(modal, "Сохранить");
+    await shelf.getByText(name).waitFor();
+    assert.equal(await shelf.locator("b").count(), 0);
+    await click(shelf, "Переименовать");
+    await modal.getByRole("textbox").fill("");
+    await click(modal, "Сохранить");
+    await click(shelf, "Дать имя");
+    await modal.getByRole("textbox").fill(name);
+    await click(modal, "Сохранить");
+    await shelf.getByText(name).waitFor();
+    await click(page, "На обложку");
+    await click(modal, "Сохранить");
+    await modal.waitFor({state:"hidden"});
+    await click(shelf, "Объединить…");
+    await modal.getByRole("searchbox").fill("Лена");
+    await modal.locator(".person-card").click();
+    assert.deepEqual(await modal.locator("bdi").allTextContents(), [name, "Лена"]);
+    await page.keyboard.press("Escape");
+    await modal.waitFor({state:"hidden"});
+    assert.equal(posts.length, 4);
+    await click(shelf, "Объединить…");
+    await modal.getByText("Лена").click();
+    reject = true;
+    await click(modal, "Объединить");
+    await modal.getByRole("alert").waitFor();
+    assert.equal(posts.length, 4);
+    reject = false;
+    await click(modal, "Объединить");
+    await shelf.getByText("Лена").waitFor();
+    assert.deepEqual(posts, [
+        {action:"rename",id:1,name}, {action:"rename",id:1,name:""},
+        {action:"rename",id:1,name}, {action:"cover",id:1,path:"test/new.jpg"}, {action:"merge",id:1,target:2},
+    ]);
+    assert.ok(page.url().includes("person=2"));
+    assert.equal(gets, 1);
+    assert.equal(await page.locator(".library").evaluate(node => node.scrollWidth <= node.clientWidth), true);
+    await page.click('[data-kind="video"]');
+    await page.waitForSelector(".library-duration");
+    assert.deepEqual(await page.locator(".library-duration").allTextContents(), ["0:01", "2:05", "1:00:01"]);
+    await page.click("[data-layout]");
+    assert.equal(await page.locator(".view-list .library-duration").count(), 3);
+    readOnly = true;
+    await page.click('[data-kind="people"]');
+    await page.waitForSelector(".library-entry .library-person");
+    assert.equal(await shelf.isVisible(), false);
+    assert.equal(gets, 2);
+    disabled = true;
+    await page.click("[data-refresh]");
+    await page.locator('[data-kind="people"]').waitFor({state:"hidden"});
+    assert.deepEqual(errors, []);
+    console.log("People gallery, search, rename, cover, merge and duration checks passed.");
+} finally {
+    await browser.close();
+}

@@ -155,11 +155,15 @@ const catalogSelect = `
 
 type catalogScanner interface{ Scan(...any) error }
 
-func (c *catalogReader) scan(row catalogScanner) (Asset, string, error) {
+func (c *catalogReader) scan(row catalogScanner, withDuration bool) (Asset, string, error) {
 	var a Asset
 	var created, modified int64
 	var thumb string
-	if err := row.Scan(&a.Path, &a.Kind, &a.Size, &created, &modified, &a.Stamp, &thumb); err != nil {
+	fields := []any{&a.Path, &a.Kind, &a.Size, &created, &modified, &a.Stamp, &thumb, &a.durationMS}
+	if !withDuration {
+		fields = fields[:len(fields)-1]
+	}
+	if err := row.Scan(fields...); err != nil {
 		return Asset{}, "", err
 	}
 	if !catalogPath(a.Path) {
@@ -201,14 +205,29 @@ func (c *catalogReader) List(ctx context.Context) ([]Asset, error) {
 		return nil, err
 	}
 	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, catalogSelect+" ORDER BY created DESC, path DESC", c.root.Name())
+	// Durations are optional and must belong to this exact file version.
+	// The mobile V2 API only accepts non-negative signed 32-bit milliseconds.
+	var durations bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+        SELECT 1 FROM sqlite_schema WHERE type='table' AND name='video_durations')`).Scan(&durations); err != nil {
+		return nil, err
+	}
+	query := catalogSelect + " ORDER BY created DESC, path DESC"
+	if durations {
+		query = `SELECT f.*,coalesce(d.duration_ms,0)
+          FROM (` + catalogSelect + `) f
+          LEFT JOIN video_durations d ON f.kind='video' AND d.path=f.path AND d.stamp=f.stamp
+            AND typeof(d.duration_ms)='integer' AND d.duration_ms BETWEEN 1 AND 2147483647
+          ORDER BY f.created DESC,f.path DESC`
+	}
+	rows, err := tx.QueryContext(ctx, query, c.root.Name())
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var assets []Asset
 	for rows.Next() {
-		a, _, err := c.scan(rows)
+		a, _, err := c.scan(rows, durations)
 		if errors.Is(err, os.ErrInvalid) {
 			continue
 		}
@@ -229,8 +248,9 @@ func (c *catalogReader) List(ctx context.Context) ([]Asset, error) {
 // An asset from an earlier listing is never sufficient authority to open a file.
 func (c *catalogReader) current(ctx context.Context, a Asset) (string, error) {
 	row := c.db.QueryRowContext(ctx, catalogSelect+" AND path=?", c.root.Name(), a.Path)
-	now, key, err := c.scan(row)
-	// Pairing can change independently of either physical file.
+	now, key, err := c.scan(row, false)
+	// Pairing and duration can change independently of either physical file.
+	a.durationMS = 0
 	a.Upload = uploadInfo{}
 	a.indexedVideoID = ""
 	if err != nil || now != a {
