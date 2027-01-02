@@ -35,9 +35,11 @@ try {
     page.on("pageerror", e => errors.push(e.message));
     const box = [.1, .1, .2, .3];
     let people = Array.from({length:53}, (_, i) => ({
-        id:i+1, count:2, name:({0:"Аня",1:"Лена",2:"Оля",38:"Женя"})[i] || "", cover:"test/a #" + i + ".jpg", box,
+        id:i+1, count:({0:1,3:3,4:4,5:1})[i] || 2,
+        name:({0:"Аня",1:"Лена",2:"Оля",38:"Женя"})[i] || "", cover:"test/a #" + i + ".jpg", box,
     }));
     let disabled = false, gets = 0, reject = false, readOnly = false;
+    const similarity = [];
     await page.route("**/*", route => {
         const request = route.request(), url = new URL(request.url()), q = url.searchParams;
         if (url.pathname === "/library") return route.fulfill({contentType:"text/html", body:"<!doctype html><body></body>"});
@@ -50,6 +52,11 @@ try {
             files:10, completed_ms:100000, smart_filters:{person:!disabled, description:true},
         }});
         if (q.get("mode") === "people") {
+            if (q.has("similar_to")) {
+                similarity.push([request.method(), url.pathname, q.get("similar_to")]);
+                if (similarity.length === 1) return route.fulfill({status:503, json:{}});
+                return route.fulfill({json:{people:[...people].reverse()}});
+            }
             gets++;
             if (readOnly) return route.fulfill({status:403, json:{}});
             return route.fulfill({json:{people,truncated:true}});
@@ -79,9 +86,12 @@ try {
         errors.push("unexpected request " + url.pathname);
         return route.abort();
     });
-    await page.goto("https://filestash.test/library#q=sea");
-    await page.addStyleTag({content:style + read("library.css")});
-    await page.addScriptTag({content:stubs + js + "\nrenderLibrary(node => document.body.append(node));"});
+    async function mount(suffix) {
+        await page.goto("https://filestash.test/library" + suffix);
+        await page.addStyleTag({content:style + read("library.css")});
+        await page.addScriptTag({content:stubs + js + "\nrenderLibrary(node => document.body.append(node));"});
+    }
+    await mount("#q=sea");
     const shelf = page.locator("[data-people-shelf]"), modal = page.locator("[data-people-dialog]");
     const button = (scope, name) => scope.getByRole("button",{name, exact:true});
     const click = async (scope, name) => button(scope, name).click();
@@ -92,7 +102,29 @@ try {
     assert.ok(thumbs.includes("/test/a #0.jpg"));
     assert.ok(thumbs.length < people.length, "offscreen portraits loaded");
     await shelf.getByText("Показана часть", {exact:false}).waitFor();
+    const shelfCards = shelf.locator(".person-card");
+    const extra = shelf.locator(".people-extra");
+    assert.equal(await shelfCards.count(), 6);
+    assert.deepEqual(await shelfCards.locator("bdi").allTextContents(), ["Аня","Лена","Оля","Без имени","Без имени","Женя"]);
+    assert.deepEqual(await shelfCards.locator("small").allTextContents(), ["1 фото","2 фото","2 фото","3 фото","4 фото","2 фото"]);
+    assert.equal(await extra.getAttribute("aria-expanded"), "false");
+    assert.match(await extra.textContent(), /47/);
+    assert.ok(!thumbs.includes("/test/a #5.jpg"));
+    await extra.click();
+    assert.equal(await shelfCards.count(), 36);
+    assert.equal(await extra.getAttribute("aria-expanded"), "true");
+    assert.ok(await shelf.evaluate(node => node.scrollWidth <= node.clientWidth));
+    await shelfCards.nth(5).click();
+    await button(shelf, "Дать имя").waitFor();
+    assert.ok(page.url().includes("person=6"));
+    await click(shelf, "Все люди");
+    await extra.waitFor();
+    assert.equal(await extra.getAttribute("aria-expanded"), "true");
+    await extra.click();
+    assert.equal(await shelfCards.count(), 6);
+    assert.equal(gets, 1);
     await shelf.getByRole("searchbox").fill("АНЯ");
+    assert.equal(await extra.isVisible(), false);
     assert.equal(await shelf.locator(".person-card").count(), 1);
     await shelf.locator(".person-card").click();
     await page.waitForSelector(".library-entry");
@@ -144,8 +176,12 @@ try {
     assert.equal(gets, 1);
     await click(shelf, "Добавить группы…");
     const options = modal.locator(".people-grid button");
-    const chosen = modal.locator('[aria-pressed="true"]');
+    const chosen = modal.locator('.people-grid [aria-pressed="true"]');
+    await modal.getByText("Показан обычный список", {exact:false}).waitFor();
+    assert.equal(await options.first().locator("bdi").textContent(), "Оля");
     assert.ok(await button(modal, "Проверить").isDisabled());
+    assert.equal(await options.count(), 36);
+    assert.equal(await modal.locator(".people-extra").count(), 0);
     assert.equal(await chosen.count(), 0);
     assert.equal(await modal.locator(".people-grid").getByText("Лена").count(), 0);
     await options.evaluateAll(items => items.forEach(item => item.click()));
@@ -157,7 +193,21 @@ try {
     assert.ok(await options.last().isEnabled());
     await click(modal, "Отмена");
     await click(shelf, "Добавить группы…");
+    const order = button(modal, "Сначала похожие");
+    await order.waitFor();
+    assert.deepEqual(similarity, Array(2).fill(["GET", "/api/files/library", "2"]));
+    assert.equal(await order.getAttribute("aria-pressed"), "true");
+    await modal.getByText("Проверьте, что это один человек.", {exact:false}).waitFor();
     assert.equal(await chosen.count(), 0);
+    assert.equal(await options.first().locator("bdi").textContent(), "Без имени");
+    await modal.getByText("Женя").click();
+    await order.click();
+    assert.equal(await order.getAttribute("aria-pressed"), "false");
+    assert.equal(await options.first().locator("bdi").textContent(), "Оля");
+    await order.click();
+    assert.equal(await chosen.locator("bdi").textContent(), "Женя");
+    await modal.getByText("Женя").click();
+    await order.click();
     await modal.getByText("Оля").click();
     await click(modal, "Дальше");
     await modal.getByText("Женя").click();
@@ -169,6 +219,8 @@ try {
     await modal.getByText("Автоматической отмены нет.", {exact:false}).waitFor();
     assert.ok(await modal.evaluate(node => node.scrollWidth <= node.clientWidth));
     await click(modal, "Изменить выбор");
+    assert.equal(await order.getAttribute("aria-pressed"), "false");
+    assert.equal(similarity.length, 2);
     assert.equal(await chosen.count(), 1);
     await click(modal, "Проверить");
     assert.equal(posts.length, 5);
@@ -197,8 +249,23 @@ try {
     disabled = true;
     await page.click("[data-refresh]");
     await page.locator('[data-kind="people"]').waitFor({state:"hidden"});
+    disabled = readOnly = false;
+    people = people.filter(group => group.id === 6);
+    await mount("?direct#kind=people&person=6");
+    await button(shelf, "Дать имя").waitFor();
+    assert.equal(requests.at(-1).person, "6");
+    await click(shelf, "Все люди");
+    await shelf.getByText("Пока есть только группы", {exact:false}).waitFor();
+    assert.equal(await shelfCards.count(), 0);
+    await extra.click();
+    assert.equal(await shelfCards.count(), 1);
+    people[0].count = 3;
+    await page.click("[data-refresh]");
+    await shelf.getByText("3 фото").waitFor();
+    assert.equal(await extra.count(), 0);
+    assert.equal(await shelfCards.count(), 1);
     assert.deepEqual(errors, []);
-    console.log("People gallery, search, rename, cover, pair and bulk merge and duration checks passed.");
+    console.log("People threshold, direct links, gallery, search, rename, cover, similarity ordering with fallback, pair and bulk merge and duration checks passed.");
 } finally {
     await browser.close();
 }

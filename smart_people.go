@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -349,6 +350,15 @@ func (c *catalog) editPerson(ctx context.Context, change personChange) error {
 }
 
 func (c *catalog) peopleAdmin(w http.ResponseWriter, r *http.Request) {
+	var similarTo int64
+	if r.URL.RawQuery != "" {
+		id, err := strconv.ParseInt(strings.TrimPrefix(r.URL.RawQuery, "similar_to="), 10, 64)
+		if err != nil || id < 1 || id > 1<<53-1 || r.URL.RawQuery != "similar_to="+strconv.FormatInt(id, 10) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		similarTo = id
+	}
 	if !c.smartSettings().Faces {
 		if r.Method == http.MethodPost {
 			w.WriteHeader(http.StatusConflict)
@@ -377,6 +387,13 @@ func (c *catalog) peopleAdmin(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	out, err := c.personSummaries(ctx)
+	if err == nil && similarTo != 0 {
+		err = c.rankPortraits(ctx, &out, similarTo)
+		if errors.Is(err, sql.ErrNoRows) {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+	}
 	if err != nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return

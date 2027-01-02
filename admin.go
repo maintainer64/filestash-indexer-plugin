@@ -49,7 +49,8 @@ func (a adminAPI) handle(c *catalog, w http.ResponseWriter, r *http.Request) {
 	}
 	if len(r.Header.Values("Authorization")) != 1 ||
 		subtle.ConstantTimeCompare([]byte("Bearer "+a.token), []byte(r.Header.Get("Authorization"))) != 1 ||
-		len(r.Header.Values("Origin")) != 0 || r.URL.RawQuery != "" {
+		len(r.Header.Values("Origin")) != 0 ||
+		(r.URL.RawQuery != "" && (r.Method != http.MethodGet || r.URL.Path != "/v1/admin/people")) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}

@@ -1,8 +1,11 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
+	"math"
+	"slices"
 )
 
 // A sample is just a reference to an existing vector. The selected subset is
@@ -59,6 +62,15 @@ func (c *catalog) initFaceProfiles() error {
    INSERT OR IGNORE INTO smart_refresh VALUES(OLD.person),(NEW.person);
  END;`)
 	if err != nil {
+		return err
+	}
+	// Rebalance legacy selections once. IDs, names, hidden people, splits and
+	// manually combined groups are never changed by a profile upgrade.
+	if _, err = tx.Exec(`CREATE TABLE IF NOT EXISTS smart_profile_versions (version INTEGER PRIMARY KEY);
+ INSERT OR IGNORE INTO smart_refresh SELECT person FROM smart_samples
+ WHERE NOT EXISTS (SELECT 1 FROM smart_profile_versions WHERE version=2)
+ GROUP BY person HAVING count(*)>12;
+ INSERT OR IGNORE INTO smart_profile_versions VALUES(2);`); err != nil {
 		return err
 	}
 	if migrate {
@@ -129,27 +141,102 @@ func (refs faceReferences) register(ctx context.Context, tx *sql.Tx, id int64, v
 	return err
 }
 
-// One score per person, even for a person with many confirmed views.
-// Matching two distinct supports is enough to join, never to become a seed.
+// Score one identity once. A good angle need not look like the first
+// capture. Require independent corroboration before trusting a non-seed.
+// Consensus-only assignments never become references for the next photo.
 func (refs faceReferences) score(v []float32) (float64, bool) {
-	var direct, best, second float64
+	var first, support float64
+	var top [3]float64
+	var nearest [3][]float32
 	for _, ref := range refs {
 		s := dotVector(ref.v, v)
 		if ref.role == seedView {
-			direct = max(direct, s)
-			continue
+			first = max(first, s)
+		} else {
+			support = max(support, s)
 		}
-		if s > best {
-			best, second = s, best
-		} else if s > second {
-			second = s
+		for i, x := range top {
+			if s > x {
+				copy(top[i+1:], top[i:2])
+				copy(nearest[i+1:], nearest[i:2])
+				top[i], nearest[i] = s, ref.v
+				break
+			}
 		}
 	}
-	eligible := direct >= faceScore
-	if eligible {
-		direct = max(direct, (direct+best)/2)
+	direct := first >= faceScore
+	score := first
+	if direct {
+		score = max(score, (first+support)/2)
 	}
-	return max(direct, second), eligible
+	if top[0] < faceScore || top[1] < .41 {
+		return score, direct
+	}
+	// Two views can confirm a third picture. Preserve the threshold on
+	// their mean, and the existing margin over every competing identity.
+	mean := (top[0] + top[1]) / 2
+	if mean >= faceScore {
+		score = max(score, mean)
+	}
+	if top[2] >= .36 && mean >= faceScore {
+		// Cosine against the normalized mean of the three nearest views.
+		// Cap the advantage over a competing single portrait at one margin.
+		a, b, c := nearest[0], nearest[1], nearest[2]
+		norm2 := 3 + 2*(dotVector(a, b)+dotVector(a, c)+dotVector(b, c))
+		if norm2 > 0 {
+			consensus := (top[0] + top[1] + top[2]) / math.Sqrt(norm2)
+			score = max(score, min(1, top[0]+faceMargin, consensus))
+		}
+	}
+	return score, direct
+}
+
+// Always keep the first seed. Taking only maximally different examples
+// from a large merge overrepresents outliers. Use the center of the
+// non-indirect examples to prioritize representative captures, then
+// reserve the remaining slots for the most diverse seed views.
+func (views faceReferences) representatives() faceReferences {
+	if len(views) == 0 {
+		return nil
+	}
+	views[0].role = seedView
+	var refs faceReferences
+	if len(views) > faceViews {
+		var sum [faceDimensions]float32
+		for _, view := range views {
+			for i, x := range view.v {
+				sum[i] += x
+			}
+		}
+		type example struct {
+			score float64
+			id    int
+		}
+		order := make([]example, 0, len(views)-1)
+		for i := 1; i < len(views); i++ {
+			order = append(order, example{dotVector(views[i].v, sum[:]), i})
+		}
+		slices.SortStableFunc(order, func(a, b example) int { return cmp.Compare(b.score, a.score) })
+		refs = append(refs, views[0])
+		for _, e := range order {
+			view := views[e.id]
+			if refs.slot(view) >= 0 {
+				refs = append(refs, view)
+			}
+			if len(refs) >= faceViews/2 {
+				break
+			}
+		}
+	}
+	fixed := len(refs)
+	for _, view := range views {
+		if slot := refs.slot(view); slot == len(refs) {
+			refs = append(refs, view)
+		} else if slot >= fixed {
+			refs[slot] = view
+		}
+	}
+	return refs
 }
 
 // Keep the bounded selection in SQLite so that a restart cannot turn a
@@ -189,16 +276,10 @@ func refreshFaceProfiles(ctx context.Context, tx *sql.Tx) error {
 				rows.Close()
 				return err
 			}
-			if len(refs) == 0 {
-				view.role = seedView
-			}
 			view.v = unpackVector(raw)
-			if slot := refs.slot(view); slot == len(refs) {
-				refs = append(refs, view)
-			} else if slot >= 0 {
-				refs[slot] = view
-			}
+			refs = append(refs, view)
 		}
+		refs = refs.representatives()
 		err = rows.Err()
 		rows.Close()
 		if err != nil {

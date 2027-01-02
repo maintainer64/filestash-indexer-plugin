@@ -98,7 +98,7 @@ func mobilePreferences(faces bool) map[string]any {
 		"emailNotifications": map[string]bool{"enabled": false, "albumInvite": false, "albumUpdate": false},
 		"folders":            hidden, "sharedLinks": hidden, "tags": hidden,
 		"memories":      map[string]any{"enabled": false, "duration": 5, "sidebarWeb": false},
-		"people":        map[string]any{"enabled": faces, "sidebarWeb": false, "updateStrategy": "self", "minimumFaces": 2},
+		"people":        map[string]any{"enabled": faces, "sidebarWeb": false, "updateStrategy": "self", "minimumFaces": minimumFaces},
 		"purchase":      map[string]any{"showSupportBadge": false, "hideBuyButtonUntil": "2022-02-12T00:00:00.000Z"},
 		"ratings":       map[string]bool{"enabled": false},
 		"recentlyAdded": map[string]bool{"sidebarWeb": false},

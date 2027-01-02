@@ -169,7 +169,7 @@ Set `config.high_resolution` to `true` to let the Windows x64 indexer use larger
 
 Use `config.paused` to pause both processing and new archive reads. The response field `originals` describes the latest archive request. It contains `total`, `waiting` for a worker receipt, `received` for accepted frames and `fallback` for reads redirected to the thumbnail cache. Check the ordinary `pending`, `processed`, `missing` and `failed` counters for analysis progress. An accepted frame can still be waiting for a model. Wait for `waiting` to reach zero before starting another batch.
 
-Administrators can list counts with `GET /v1/admin/places` or `GET /v1/admin/people`. The latter supports POST with an `id` and an `action` of `rename` (add `name`), `cover` or `split` (add `path`), `merge` (add `target`), `merge_many` (add `sources`), or `ignore`. These actions update the catalog only.
+Administrators can list counts with `GET /v1/admin/places` or `GET /v1/admin/people`. Add `?similar_to=<positive person ID>` to the people GET to rank the same directory by similarity to the selected group, including that group. This optional order is advisory. It exposes no scores or vectors. The latter endpoint supports POST with an `id` and an `action` of `rename` (add `name`), `cover` or `split` (add `path`), `merge` (add `target`), `merge_many` (add `sources`), or `ignore`. These actions update the catalog only.
 
 The Windows worker submits version-bound receipts to `POST /v1/thumbnails/exif` using the service credential. A `cached` event for an interactive cache write carries a versioned `key` and no job ID in the thumbnail acknowledgement array. Never expose the service API to the browser.
 
@@ -181,7 +181,7 @@ An upgrade leaves old videos alone. To process existing videos, POST `{"action":
 
 ## Shared portrait changes on Windows
 
-The signed-in Filestash library exposes `GET /api/files/library?mode=people` and `POST /api/files/library/people`. The response contains `people` and optional `truncated`. Each group has a numeric `id`, `name`, `count`, relative photo path `cover` and normalized `box` with x, y, width and height. Use the same-origin library UI. These calls require a full-library editable cookie session, the Filestash request header and HTTPS. Writes check the origin, the root and all selected groups. All edits are shared. The indexer and its admin credential remain private. Mobile clients, shared links and MCP cannot write through these routes.
+The signed-in Filestash library exposes `GET /api/files/library?mode=people` and `POST /api/files/library/people`. Append `&similar_to=<group ID>` to the GET to rank the merge picker. The response contains `people` and optional `truncated`. Each group has a numeric `id`, `name`, `count`, relative photo path `cover` and normalized `box` with x, y, width and height. Use the same-origin library UI. These calls require a full-library editable cookie session, the Filestash request header and HTTPS. Writes check the origin, the root and all selected groups. All edits are shared. The indexer and its admin credential remain private. Mobile clients, shared links and MCP cannot write through these routes.
 
 Send exactly three fields. For `rename` or `cover`, include the group's `id` and its new `name` or `path`, respectively. Both routes for editing people accept the following merge formats.
 

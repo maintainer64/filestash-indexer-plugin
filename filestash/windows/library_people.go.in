@@ -10,8 +10,10 @@ import (
 	"io/fs"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -111,7 +113,7 @@ func portraitAllowed(app *App, p string) bool {
 
 // Fixed loopback route. Never forward a browser path, cookie or raw body to
 // an admin endpoint. Bind reads and mutations to the configured storage root.
-func portraitRequest(app *App, r *http.Request, rootID, secret string, change *portraitChange) (libraryPeople, int) {
+func portraitRequest(app *App, r *http.Request, rootID, secret string, change *portraitChange, similarTo int64) (libraryPeople, int) {
 	var result libraryPeople
 	method := http.MethodGet
 	var body []byte
@@ -122,6 +124,9 @@ func portraitRequest(app *App, r *http.Request, rootID, secret string, change *p
 	req, err := http.NewRequestWithContext(r.Context(), method, "http://127.0.0.1:8335/v1/admin/people", bytes.NewReader(body))
 	if err != nil {
 		return result, 503
+	}
+	if similarTo > 0 {
+		req.URL.RawQuery = "similar_to=" + strconv.FormatInt(similarTo, 10)
 	}
 	req.Header.Set("X-Indexer-Root-SHA256", rootID)
 	req.Header.Set("Authorization", "Bearer "+secret)
@@ -144,10 +149,18 @@ func portraitRequest(app *App, r *http.Request, rootID, secret string, change *p
 		return result, 502
 	}
 	allowed := result.People[:0]
+	targetVisible := similarTo == 0
 	for _, p := range result.People {
 		if p.ID > 0 && p.Count > 0 && p.Box != nil && portraitAllowed(app, p.Cover) {
 			allowed = append(allowed, p)
+			if p.ID == similarTo {
+				targetVisible = true
+			}
 		}
+	}
+	// Never reveal the ordering for a hidden or unauthorized portrait.
+	if !targetVisible {
+		return libraryPeople{}, 409
 	}
 	result.People = allowed
 	return result, 200
@@ -164,11 +177,21 @@ func FileLibraryPeople(app *App, w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var op portraitChange
+	var similarTo int64
 	switch r.Method {
 	case "GET":
-		if r.URL.Query().Get("mode") != "people" {
+		q, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil || len(q["mode"]) != 1 || q.Get("mode") != "people" || len(q) > 1 && (len(q) != 2 || len(q["similar_to"]) != 1) {
 			w.WriteHeader(400)
 			return
+		}
+		if q.Has("similar_to") {
+			id := q.Get("similar_to")
+			similarTo, err = strconv.ParseInt(id, 10, 64)
+			if err != nil || similarTo <= 0 || similarTo > 1<<53-1 || strconv.FormatInt(similarTo, 10) != id {
+				w.WriteHeader(400)
+				return
+			}
 		}
 	case "POST":
 		content, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
@@ -196,7 +219,7 @@ func FileLibraryPeople(app *App, w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rootID := fmt.Sprintf("%x", sha256.Sum256([]byte(root.Name())))
-	out, status := portraitRequest(app, r, rootID, secret, nil)
+	out, status := portraitRequest(app, r, rootID, secret, nil, similarTo)
 	if status != 200 {
 		w.WriteHeader(status)
 		return
@@ -222,7 +245,7 @@ func FileLibraryPeople(app *App, w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(409)
 			return
 		}
-		out, status = portraitRequest(app, r, rootID, secret, &op)
+		out, status = portraitRequest(app, r, rootID, secret, &op, 0)
 		if status != 200 {
 			w.WriteHeader(status)
 			return

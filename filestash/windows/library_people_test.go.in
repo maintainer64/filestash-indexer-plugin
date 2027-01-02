@@ -57,12 +57,19 @@ func TestPortraitLibrary(t *testing.T) {
 	prev := libraryHTTP
 	t.Cleanup(func() { libraryHTTP = prev })
 	writes := 0
-	var lastPost string
+	var lastPost, wantQuery string
+	sortedGets := 0
 	want := fmt.Sprintf("%x", sha256.Sum256([]byte(dir)))
 	activeRoot := want
 	libraryHTTP = &http.Client{Transport: catalogTransport(func(req *http.Request) (*http.Response, error) {
-		if req.URL.String() != "http://127.0.0.1:8335/v1/admin/people" || req.Header.Get("Authorization") != "Bearer "+token || req.Header.Get("X-Indexer-Root-SHA256") != want || req.Header.Get("Cookie") != "" || req.Header.Get("Origin") != "" {
+		if req.URL.String() != "http://127.0.0.1:8335/v1/admin/people"+wantQuery || req.Header.Get("Authorization") != "Bearer "+token || req.Header.Get("X-Indexer-Root-SHA256") != want || req.Header.Get("Cookie") != "" || req.Header.Get("Origin") != "" {
 			t.Fatal("unsafe forwarding")
+		}
+		if req.URL.RawQuery != "" {
+			if req.Method != "GET" {
+				t.Fatal("similarity sort must be read-only")
+			}
+			sortedGets++
 		}
 		if req.Method == "POST" {
 			writes++
@@ -82,11 +89,12 @@ func TestPortraitLibrary(t *testing.T) {
 			{"id":5,"cover":"gone.jpg","count":1,"box":[0,0,1,1]}
 		]}`))}, nil
 	})}
+	var query string
 	call := func(body, origin string, code int) {
 		t.Helper()
 		method, url := "POST", "https://files.example.org/api/files/library/people"
 		if body == "" {
-			method, url = "GET", "https://files.example.org/api/files/library?mode=people"
+			method, url = "GET", "https://files.example.org/api/files/library?mode=people"+query
 		}
 		req := httptest.NewRequest(method, url, strings.NewReader(body))
 		req.AddCookie(&http.Cookie{Name: "auth", Value: "session"})
@@ -112,6 +120,29 @@ func TestPortraitLibrary(t *testing.T) {
 	const merge = `{"action":"merge","id":1,"target":2}`
 	const batch = `{"action":"merge_many","id":1,"sources":[4,2]}`
 	call("", "", 200)
+	for _, invalid := range []string{"", "0", "-1", "01", "3.14", "%2B1", "9007199254740992", "1%26q=x", "1&similar_to=2", "1&mode=files", "1&extra=2", "%gg"} {
+		query = "&similar_to=" + invalid
+		call("", "", 400)
+	}
+	query = "&similar_to=1"
+	wantQuery = "?similar_to=1"
+	call("", "", 200)
+	call("", "https://other.example.org", 403)
+	app.Share.Id = "share"
+	call("", "", 403)
+	app.Share.Id = ""
+	app.Session["path"] = "/limited/"
+	call("", "", 403)
+	app.Session["path"] = "/"
+	for _, id := range []string{"3", "99"} {
+		query = "&similar_to=" + id
+		wantQuery = "?similar_to=" + id
+		call("", "", 409)
+	}
+	if sortedGets != 3 || writes != 0 {
+		t.Fatalf("unexpected sorting requests, reads=%d writes=%d", sortedGets, writes)
+	}
+	query, wantQuery = "", ""
 	call(rename, origin, 200)
 	call(merge, origin, 200)
 	call(`{"action":"cover","id":1,"path":"a.jpg"}`, origin, 200)
