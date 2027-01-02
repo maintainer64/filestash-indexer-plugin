@@ -5,6 +5,91 @@ import { CSS } from "../../helpers/loader.js";
 import AdminHOC from "./decorator.js";
 import transition from "./animate.js";
 
+const smartModules = [
+    ["exif", "Дата съёмки и камера", "EXIF"],
+    ["places", "GPS и ближайший город", "GeoNames"],
+    ["similar", "Похожие фотографии", "pHash"],
+    ["faces", "Группировка лиц", "YuNet + SFace"],
+    ["objects", "Предметы", "NanoDet"],
+    ["semantic", "Поиск по сюжету", "TinyCLIP"],
+];
+const smartPermissions = [
+    ["faces", "Люди и группы лиц"],
+    ["locations", "EXIF, места и точные GPS-координаты"],
+    ["semantic", "Метки и поиск по содержимому"],
+];
+const checkbox = (key, title) => `<label class="permission"><span class="component_checkbox"><input name="${key}" type="checkbox" autocomplete="off"><span></span></span>${title}</label>`;
+const smartForm = `
+    <details data-analysis>
+        <summary>Анализ фотографий <small data-queue></small></summary>
+        <small role="status" data-smart-status></small>
+        <form autocomplete="off" data-smart>
+            <fieldset disabled>
+                <legend>Локальный анализ</legend>
+                <small>Модели обрабатывают только готовые миниатюры. EXIF читается при создании новых копий.</small>
+                <small>Люди и координаты видны пользователям с доступом к фотографиям.</small>
+                <small>Модели скачиваются отдельно. Вместе с первой устанавливается ONNX Runtime.</small>
+                <small hidden data-cache-warning>Для анализа миниатюр запустите индексатор с <code>--smart-cache</code> или <code>--mcp-cache</code>.</small>
+                <small hidden data-inference-warning>Для анализа лиц, предметов и сюжетов нужен индексатор Windows x64.</small>
+                ${smartModules.map(([key, title, model]) => `
+                    <div class="operation">
+                        <div>${checkbox(key, title)}<small>${model}</small></div>
+                        ${["exif","similar"].includes(key) ? "" : `<button class="light" type="button" data-install="${key}"></button>`}
+                    </div>`).join("")}
+                <small>Ближайшие города по данным <a href="https://www.geonames.org/" target="_blank" rel="noopener noreferrer">GeoNames</a> (<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0</a>)</small>
+                <div class="fields">
+                    <label>Интервал, мс
+                        <input name="interval_ms" type="number" class="component_input" min="250" max="60000" required>
+                    </label>
+                    <label>Выгрузить при простое, мин
+                        <input name="idle_minutes" type="number" class="component_input" min="1" max="60" required>
+                    </label>
+                </div>
+                <small>Один поток CPU</small>
+                ${checkbox("pause_busy", "Пауза при нагрузке")}
+                ${checkbox("manual_only", "Добавлять миниатюры в очередь только вручную")}
+                ${checkbox("paused", "Приостановить анализ миниатюр")}
+                <button class="emphasis" type="submit">Сохранить</button>
+            </fieldset>
+        </form>
+        <fieldset data-tasks disabled>
+            <legend>Очередь</legend>
+            <small data-smart-error></small>
+            <small data-awaiting></small>
+            <small>Используются сохранённые настройки. Индексатор пропустит отсутствующие и уже обработанные миниатюры.</small>
+            <button class="light" data-job="sample">Проба на 500 фото</button>
+            <button class="light" data-job="backfill">Обработать кэш</button>
+            <button class="light" data-job="retry">Повторить пропуски и ошибки</button>
+            <button class="light" data-job="refresh">Обновить состояние</button>
+        </fieldset>
+        <fieldset>
+            <legend>Люди и места</legend>
+            <small>Перед изменениями проверьте снимки нужной группы в ленте.</small>
+            <button data-load-people class="light">Показать группы</button>
+            <button data-load-places class="light" hidden aria-expanded="false" aria-controls="indexed-places">Показать места</button>
+            <div id="indexed-places" hidden></div>
+            <form data-people autocomplete="off" hidden>
+                <small data-truncated hidden>Здесь показаны только подписанные и самые частые группы.</small>
+                <label hidden>Найти группу по имени или номеру<input class="component_input" name="findGroup" maxlength="64"></label>
+                <label>Группа<select name="person" class="component_input" required></select></label>
+                <a data-view-person target="_blank" rel="noopener noreferrer">Показать в ленте</a>
+                <label>Действие
+                    <select name="operation" class="component_input">
+                        <option value="rename">Дать имя</option>
+                        <option value="merge">Объединить с другой группой</option>
+                        <option value="split">Выделить фото в новую группу</option>
+                        <option value="ignore">Скрыть группу</option>
+                    </select>
+                </label>
+                <label>Имя<input class="component_input" name="label" maxlength="64" required></label>
+                <label hidden>Найти целевую группу по имени или номеру<input class="component_input" name="toGroup" maxlength="64"></label>
+                <label>Целевая группа<select name="destination" class="component_input" required></select></label>
+                <label>Путь внутри библиотеки<input class="component_input" name="photo" maxlength="4096" placeholder="Photos/IMG_0001.jpg" required spellcheck="false"></label>
+                <button type="submit" class="emphasis">Применить</button>
+            </form>
+        </fieldset>
+    </details>`;
+
 const indexForm = `
     <form autocomplete="off">
         <fieldset disabled>
@@ -21,6 +106,7 @@ const indexForm = `
             <button class="emphasis">Сохранить</button>
         </fieldset>
     </form>
+    ${smartForm}
     <fieldset data-maintenance disabled>
         <legend>Обслуживание</legend>
         <div class="operation">
@@ -56,6 +142,7 @@ const mcpForm = `
             <label class="permission"><span class="component_checkbox"><input type="checkbox" checked disabled><span></span></span>Индекс и дубликаты</label>
             <label class="permission"><span class="component_checkbox"><input name="previews" type="checkbox"><span></span></span>Готовые миниатюры</label>
             <small data-previews></small>
+            ${smartPermissions.map(([key, title]) => checkbox(key, title)).join("")}
             <label class="permission"><span class="component_checkbox"><input name="originals" type="checkbox" autocomplete="off"><span></span></span>Чтение оригиналов с HDD</label>
             <small>Позволяет скачать файл целиком. Все права MCP ограничены чтением.</small>
             <button class="emphasis">Выпустить токен</button>
@@ -157,6 +244,8 @@ export default AdminHOC(async function(render) {
                 if ([400,422].includes(res.status)) throw new Error("Проверьте имя подпапки и режим загрузки.");
                 throw new Error("Настройки Immich недоступны. Проверьте службу и нажмите «Обновить».");
             }
+            if (resource === "people" && [400,409,422].includes(res.status))
+                throw new Error("Проверьте группы и путь. Нельзя объединить людей с одного снимка. Для разделения нужно хотя бы два снимка.");
             if (res.status === 409) throw new Error(resource === "mcp" ? "Имя занято. Выберите другое." : "Операция уже выполняется.");
             if (res.status === 400) throw new Error("Проверьте имена папок, их регистр и значения полей.");
             if (res.status === 500 && resource === "cache") throw new Error("Очистка не завершилась. Часть миниатюр могла остаться.");
@@ -185,6 +274,226 @@ export default AdminHOC(async function(render) {
             busy = false;
             page.removeAttribute("aria-busy");
         }
+    }
+    const analysis = get("[data-smart]");
+    const people = get("[data-people]");
+    const boolKeys = [...smartModules.map(([key]) => key), "pause_busy", "manual_only", "paused"];
+    let smartTimer, savedConfig;
+    onDestroy(() => clearTimeout(smartTimer));
+    function smartNotice(message, error = false) {
+        const line = get("[data-smart-status]");
+        line.classList.toggle("error", error);
+        line.textContent = message;
+    }
+    function smartRun(action) {
+        return run(async () => {
+            smartNotice("");
+            try {
+                smartNotice(await action() || "");
+            } catch (err) {
+                smartNotice(err.message, true);
+            }
+        });
+    }
+    function readSmart() {
+        const f = analysis.elements;
+        return { ...Object.fromEntries(boolKeys.map(key => [key, f[key].checked])),
+            interval_ms:f.interval_ms.valueAsNumber, idle_minutes:f.idle_minutes.valueAsNumber };
+    }
+    function hidePlaces() {
+        get("#indexed-places").hidden = true;
+        get("#indexed-places").replaceChildren();
+        get("[data-load-places]").setAttribute("aria-expanded", "false");
+        get("[data-load-places]").textContent = "Показать места";
+    }
+    function showSmart(data, fill = false) {
+        const { config, ready, installing } = data;
+        if (!config || !ready || boolKeys.some(key => typeof config[key] !== "boolean") ||
+            !Number.isInteger(config.interval_ms) || !Number.isInteger(config.idle_minutes)) {
+            throw new Error("Проверьте версию индексатора.");
+        }
+        const f = analysis.elements;
+        if (fill) {
+            for (const key of boolKeys) f[key].checked = config[key];
+            for (const key of ["interval_ms","idle_minutes"]) f[key].value = config[key];
+            savedConfig = JSON.stringify(readSmart());
+        }
+        get("[data-smart] fieldset").disabled = get("[data-tasks]").disabled = false;
+        get("[data-queue]").textContent = [
+            config.paused && "Пауза",
+            "Обработано " + data.processed,
+            "В очереди " + data.pending,
+            "Без копии " + data.missing,
+            "Ошибок " + data.failed,
+        ].filter(Boolean).join(" · ");
+        const missing = smartModules.filter(([key]) => config[key] && ready[key] === false).map(([, , model]) => model);
+        get("[data-awaiting]").textContent = missing.length ? "Ожидают загрузки — " + missing.join(", ") : "";
+        get("[data-load-places]").hidden = !(config.exif && config.places);
+        if (fill || !config.exif || !config.places) hidePlaces();
+        get("[data-cache-warning]").hidden = data.cache !== false;
+        get("[data-inference-warning]").hidden = data.inference !== false;
+        get("[data-smart-error]").textContent = data.error || "";
+        get('[data-job="retry"]').disabled = !(data.failed || data.missing);
+        for (const button of analysis.querySelectorAll("[data-install]")) {
+            const key = button.dataset.install;
+            button.textContent = installing === key ? "Загрузка…" :
+                ready[key] ? "Установлено" : "Скачать";
+            const unsupported = key !== "places" && data.inference === false;
+            button.hidden = unsupported;
+            button.disabled = Boolean(unsupported || installing || ready[key]);
+            f[key].disabled = unsupported && !config[key];
+        }
+        clearTimeout(smartTimer);
+        if (installing && !abort.signal.aborted) smartTimer = setTimeout(async function checkInstall() {
+            if (busy || document.hidden) {
+                smartTimer = setTimeout(checkInstall, 5000);
+                return;
+            }
+            try {
+                const result = await api("smart");
+                if (!busy) showSmart(result);
+            } catch {
+                if (!abort.signal.aborted) smartNotice("Обновите состояние для проверки загрузки.", true);
+            }
+        }, 5000);
+    }
+    async function refreshAnalysis() {
+        try {
+            showSmart(await api("smart"), true);
+            smartNotice("");
+        } catch (err) {
+            // A previous indexer version must not block library maintenance.
+            get("[data-smart] fieldset").disabled = get("[data-tasks]").disabled = true;
+            get("[data-queue]").textContent = "Недоступно";
+            hidePlaces();
+            get("[data-load-places]").hidden = true;
+            smartNotice(err.message, true);
+        }
+    }
+    function bindAnalysis() {
+        const f = analysis.elements;
+        f.places.onchange = () => { if (f.places.checked) f.exif.checked = true; };
+        f.exif.onchange = () => { if (!f.exif.checked) f.places.checked = false; };
+        analysis.onsubmit = e => {
+            e.preventDefault();
+            smartRun(async () => {
+                showSmart(await api("smart", {config:readSmart()}), true);
+                return "Настройки сохранены.";
+            });
+        };
+        for (const button of analysis.querySelectorAll("[data-install]")) button.onclick = () => smartRun(async () => {
+            const module = button.dataset.install;
+            if (!confirm("Скачать выбранный компонент на сервер?")) return;
+            showSmart(await api("smart", {action:"install", module}));
+        });
+        for (const button of page.querySelectorAll("[data-job]")) button.onclick = () => smartRun(async () => {
+            const action = button.dataset.job;
+            if (action === "refresh") return showSmart(await api("smart"));
+            if (JSON.stringify(readSmart()) !== savedConfig) throw new Error("Сначала сохраните настройки.");
+            if (action === "backfill" && !confirm("Поставить в очередь все необработанные миниатюры из кэша?")) return;
+            showSmart(await api("smart", {action}));
+            return "Задание принято.";
+        });
+        const p = people.elements;
+        let groups = [];
+        function fillGroups(select, term, preferred) {
+            const merge = select === p.destination;
+            const word = term.toLowerCase().trim().replace(/^#/, "");
+            const matches = [];
+            let selected;
+            for (const group of groups) {
+                const id = String(group.id);
+                if (merge && p.person.value === id) continue;
+                if (id === preferred || id === word) selected = group;
+                else if (matches.length < 100 && (id.startsWith(word) || group.name?.toLowerCase().includes(word))) matches.push(group);
+                if (matches.length === 100 && (selected || (!preferred && !/^\d+$/.test(word)))) break;
+            }
+            if (selected) {
+                matches.unshift(selected);
+                if (matches.length > 100) matches.pop();
+            }
+            select.replaceChildren();
+            if (merge || !matches.length) select.append(new Option("Выберите группу", ""));
+            for (const {id,name,count} of matches) {
+                const option = new Option(["#" + id, name, "Фото " + count].filter(Boolean).join(" · "), String(id));
+                option.dataset.name = name || "";
+                select.append(option);
+            }
+        }
+        const updateAction = () => {
+            const action = p.operation.value;
+            for (const [field, op] of [[p.label,"rename"],[p.destination,"merge"],[p.photo,"split"]]) {
+                field.disabled = field.parentElement.hidden = action !== op;
+            }
+            p.toGroup.disabled = p.toGroup.parentElement.hidden = action !== "merge" || groups.length <= 100;
+        };
+        const updatePerson = () => {
+            const link = get("[data-view-person]");
+            link.hidden = !p.person.value;
+            link.href = toHref("/library") + "#person=" + encodeURIComponent(p.person.value);
+            p.label.value = p.person.selectedOptions[0]?.dataset.name || "";
+            p.photo.value = p.toGroup.value = "";
+            fillGroups(p.destination, "");
+            updateAction();
+        };
+        function showGroups(data, preferred) {
+            people.hidden = true;
+            groups = (data.people || []).filter(({id}) => Number.isSafeInteger(id) && id > 0);
+            if (!groups.length) return "Групп пока нет.";
+            get("[data-truncated]").hidden = !data.truncated;
+            p.findGroup.parentElement.hidden = groups.length <= 100;
+            p.findGroup.value = "";
+            fillGroups(p.person, "", preferred);
+            p.operation.value = "rename";
+            updatePerson();
+            people.hidden = false;
+        }
+        p.findGroup.oninput = () => {
+            fillGroups(p.person, p.findGroup.value);
+            updatePerson();
+        };
+        p.toGroup.oninput = () => fillGroups(p.destination, p.toGroup.value);
+        p.person.onchange = updatePerson;
+        p.operation.onchange = updateAction;
+        get("[data-load-people]").onclick = () => smartRun(async () => showGroups(await api("people"), p.person.value));
+        const places = get("#indexed-places"), togglePlaces = get("[data-load-places]");
+        togglePlaces.onclick = () => smartRun(async () => {
+            if (!places.hidden) return hidePlaces();
+            const data = await api("places");
+            const list = document.createDocumentFragment();
+            for (const {city, country, count} of data.places || []) {
+                if (!city || !Number.isSafeInteger(count) || count < 1) continue;
+                const link = document.createElement("a");
+                link.href = toHref("/library") + "#place=" + encodeURIComponent(city);
+                link.target = "_blank";
+                link.rel = "noopener noreferrer";
+                link.textContent = [city, country].filter(Boolean).join(", ") + " · " + count.toLocaleString();
+                list.append(link);
+            }
+            if (!list.childElementCount) return "В индексе пока нет городов.";
+            if (data.truncated) {
+                const hint = document.createElement("small");
+                hint.textContent = "Показана часть городов.";
+                list.append(hint);
+            }
+            places.replaceChildren(list);
+            places.hidden = false;
+            togglePlaces.textContent = "Скрыть места";
+            togglePlaces.setAttribute("aria-expanded", "true");
+        });
+        people.onsubmit = e => {
+            e.preventDefault();
+            smartRun(async () => {
+                const action = p.operation.value, id = Number(p.person.value);
+                const input = {action, id};
+                if (action === "rename") input.name = p.label.value.trim();
+                if (action === "merge") input.target = Number(p.destination.value);
+                if (action === "split") input.path = p.photo.value.replaceAll("\\", "/");
+                if (action !== "rename" && !confirm(p.operation.selectedOptions[0].textContent + " · #" + id + (input.target ? " → #" + input.target : "") + "?")) return;
+                showGroups(await api("people", input), String(input.target || id));
+                return "Группа обновлена.";
+            });
+        };
     }
     function showIndex(data, fill = true) {
         const mode = data.watch_active ? "События Windows подключены" :
@@ -237,7 +546,8 @@ export default AdminHOC(async function(render) {
         for (const client of data.clients) {
             const row = createElement(`<div class="operation"><div><strong></strong><small></small></div><button class="light">Отозвать</button></div>`);
             row.querySelector("strong").textContent = client.name + " · " + client.folder;
-            const caps = ["индекс", client.previews && "миниатюры", client.originals && "оригиналы"].filter(Boolean);
+            const caps = ["индекс", client.previews && "миниатюры", client.originals && "оригиналы",
+                ...smartPermissions.map(([key, title]) => client[key] && title)].filter(Boolean);
             const until = new Date(client.expires * 1000);
             row.querySelector("small").textContent = caps.join(", ") + (until <= new Date() ? " · истёк " : " · до ") + until.toLocaleString("ru-RU");
             row.querySelector("button").onclick = () => run(async () => {
@@ -278,7 +588,10 @@ export default AdminHOC(async function(render) {
     async function refresh() {
         if (immich) showImmich(await api("immich"));
         else if (mcp) showClients(await api("mcp"));
-        else showIndex(await api("settings"));
+        else {
+            showIndex(await api("settings"));
+            await refreshAnalysis();
+        }
     }
     get("[data-refresh]").onclick = () => run(refresh);
     if (immich) {
@@ -314,9 +627,12 @@ export default AdminHOC(async function(render) {
             run(async () => {
                 const folder = fields.folder.value.trim().replaceAll("\\", "/");
                 const originals = fields.originals.checked;
-                if ((folder === "." || originals) && !confirm("Выдать доступ к " +
-                    (folder === "." ? "всей библиотеке" : folder) + (originals ? ", включая оригиналы на HDD?" : "?"))) return;
+                const rights = smartPermissions.filter(([key]) => fields[key].checked);
+                if ((folder === "." || originals || rights.length) && !confirm("Выдать доступ к " +
+                    (folder === "." ? "всей библиотеке" : folder) + (originals ? ", включая оригиналы на HDD?" : "?") +
+                    rights.map(([, title]) => "\n" + title).join(""))) return;
                 const result = await api("mcp", { action: "issue", name: fields.client.value.trim(), folder,
+                    ...Object.fromEntries(rights.map(([key]) => [key,true])),
                     previews: fields.previews.checked, originals, ttl_hours: fields.days.valueAsNumber * 24 });
                 if (!page.isConnected || !result.token) return;
                 hideSecret();
@@ -360,5 +676,6 @@ export default AdminHOC(async function(render) {
             return "Задание принято. Для проверки состояния нажмите «Обновить».";
         });
     }
+    if (analysis) bindAnalysis();
     await run(refresh);
 });

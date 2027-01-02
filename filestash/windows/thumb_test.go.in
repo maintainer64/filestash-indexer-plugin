@@ -517,3 +517,40 @@ func TestClearThumbnailsOnly(t *testing.T) {
 		t.Fatal("interactive cache disabled by clear")
 	}
 }
+
+func TestExifHandoff(t *testing.T) {
+	// A TIFF string longer than four bytes is stored out of line.
+	src := []byte("II*\x00\x08\x00\x00\x00\x01\x00\x10\x01\x02\x00\x06\x00\x00\x00\x1a\x00\x00\x00\x00\x00\x00\x00Phone\x00")
+	store := &thumbStore{exif: make(chan exifPhoto, 1)}
+	store.queueExif(thumbName(1), "image/tiff", src)
+	if len(store.exif) != 0 {
+		t.Fatal("metadata enabled by default")
+	}
+	store.setExif(files.ThumbnailBatch{EXIF: true})
+	store.queueExif(thumbName(1), "image/tiff", src)
+	store.queueExif(thumbName(2), "image/tiff", src)
+	clear(src)
+	if len(store.exif) != 1 || store.warm.indexErrors.Load() != 1 {
+		t.Fatal("queue did not enforce bound")
+	}
+	p := <-store.exif
+	if !p.valid() || p.Thumb != thumbName(1) || p.Camera != "Phone" || p.Lat != nil {
+		t.Fatal("unexpected metadata")
+	}
+}
+
+func TestForegroundCachedEvent(t *testing.T) {
+	store := &thumbStore{exif: make(chan exifPhoto, 1)}
+	store.notifyCached(thumbName(1))
+	if len(store.exif) != 0 {
+		t.Fatal("disabled")
+	}
+	store.setExif(files.ThumbnailBatch{Analysis: true})
+	store.notifyCached(thumbName(2))
+	if len(store.exif) != 1 {
+		t.Fatal("missed foreground receipt")
+	}
+	if p := <-store.exif; p != (exifPhoto{Thumb: thumbName(2)}) {
+		t.Fatal("unexpected metadata")
+	}
+}

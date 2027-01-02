@@ -43,6 +43,10 @@ Returns a JSON array of files. Paths are relative to `--root` and use forward sl
 | `recursive` | `true` by default. Use `false` for direct children only. |
 | `kind` | `all` (default), `photo`, `video`, `document` or `other`. Classification uses the extension. |
 | `q` | Case-insensitive substring of the relative path. |
+| `smart` | All requested keywords must match an object or scene tag. Accepts up to eight words. |
+| `person`, `person_name` | Positive group ID or a substring of a manually assigned name. Hidden groups are excluded. |
+| `place` | Nearest city, an alias or an ISO two-letter country code. |
+| `similar` | Relative path of a photo. Returns other photos within eight bits of its perceptual hash. |
 | `sort` | `created` (default), `modified`, `size` or `path`. |
 | `order` | `desc` (default) or `asc`. Ties use ascending path. |
 | `time_field` | `created` (default), `modified` or `filename`. Affects the time filter independently of sorting. |
@@ -119,3 +123,13 @@ Use the service token. This queue exchanges jobs and receipts with an external c
 Check HTTP status before parsing a body. Errors can be plain text. Common statuses are 400 for invalid parameters, 401 for rejected credentials or admin request headers, 404 for absent or disabled routes, 405 for unsupported methods, 409 for a conflicting grant or root ID, 415 for an unsupported admin content type and 503 for an unavailable catalog.
 
 With `--metrics-port` enabled, `GET /metrics` on that separate loopback port exposes aggregate Prometheus text metrics without authentication. Check `library_watch_active`, `library_last_reconcile_timestamp_seconds`, `library_queue_paths` and `library_scan_failures_total` to diagnose stale results.
+
+## Local photo analysis
+
+See [setup and operating limits](smart.md). All features are opt-in. A file's optional `smart` object can contain `taken`, `camera`, `lat`, `lon`, `altitude`, `city`, `country`, `tags`, `people` (ID and name) and `similar` (a perceptual hash is available). The value of `taken` is local capture time with a UTC offset when known. Treat coordinates as private. File dates retain their original meanings.
+
+With the administrative credential, `GET /v1/admin/smart` reports the current `config`, installed components, execution support, queue totals and any installation in progress. For `POST`, send a JSON object containing the complete `config` from the GET response, or one action. `{"action":"install","module":"faces"}` begins a background download. Other modules are `objects`, `semantic` and `places`. Set `manual_only: true` in the configuration to suppress automatic queueing on new preview receipts. Existing jobs continue. `{"action":"sample"}` selects up to 500 distinct ready photo keys in stable key order before assigning modules. It does not enumerate the cache. `{"action":"backfill"}` queues all existing keys. `{"action":"retry"}` retries missing and failed work. All three queue actions use the saved module selection and never regenerate a thumbnail.
+
+Administrators can list counts with `GET /v1/admin/places` or `GET /v1/admin/people`. The latter supports POST with an `id` and an `action` of `rename` (add `name`), `merge` (add `target`), `split` (add `path`), or `ignore`. These actions edit catalog labels only.
+
+The Windows worker submits version-bound receipts to `POST /v1/thumbnails/exif` using the service credential. A `cached` event for an interactive cache write carries a versioned `key` and no job ID in the thumbnail acknowledgement array. Never expose the service API to the browser.

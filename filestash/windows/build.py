@@ -72,6 +72,10 @@ FILES = {
 }
 SOURCES = ("build.py", "office.py", "install_ffmpeg.py", "README.md",
            "LibreOffice-LICENSE.html", "LibreOffice-NOTICE.txt", *PATCHES, *FILES)
+# Keep one byte-bounded JPEG/HEIF/TIFF reader in the repository. In the
+# standalone source archive the same reviewed files live beside this script.
+SHARED = ("live_metadata.go", "exif_parse.go")
+META = HERE / "metadata" if (HERE / "metadata").is_dir() else HERE.parents[1]
 TEST_PACKAGES = ["./" + path for path in OVERLAY if not path.startswith("public/")]
 
 
@@ -88,6 +92,17 @@ def prepare(src):
         if (HERE / name).is_symlink() or not (HERE / name).is_file():
             raise ValueError("Missing or linked source: " + name)
     installed = []
+    for name in SHARED:
+        source = META / name
+        if source.is_symlink() or not source.is_file():
+            raise ValueError("Missing or linked parser: " + name)
+        data = source.read_bytes()
+        if not data.startswith(b"package main"):
+            raise ValueError("Unexpected parser package: " + name)
+        dest = "server/plugin/plg_preview/" + name
+        (src / dest).parent.mkdir(parents=True, exist_ok=True)
+        (src / dest).write_bytes(data.replace(b"package main", b"package plg_preview", 1))
+        installed.append(dest)
     for name in PATCHES:
         sp.run(["git", "apply", str(HERE / name)], check=True, cwd=src)
     for name, dest in FILES.items():
@@ -103,7 +118,8 @@ def prepare(src):
     (src / mime).write_text("\n".join(lines[:3] + sorted(lines[3:-1]) + ["}", ""]),
                             encoding="utf-8", newline="\n")
     constants = "server/pkg/env/constants_generated.go"
-    ref = hashlib.sha256(b"".join((HERE / name).read_bytes() for name in SOURCES)).hexdigest()[:40]
+    inputs = [HERE / name for name in SOURCES] + [META / name for name in SHARED]
+    ref = hashlib.sha256(b"".join(path.read_bytes() for path in inputs)).hexdigest()[:40]
     (src / constants).write_text(f'package env\nvar BUILD_REF = "{ref}"\nvar BUILD_DATE = "20270101"\n',
                                  encoding="utf-8", newline="\n")
     return [*installed, mime, constants]
@@ -137,6 +153,8 @@ def source_bundle(src, installed):
             add(name, path.read_bytes())
         for name in SOURCES:
             add("windows/" + name, (HERE / name).read_bytes())
+        for name in SHARED:
+            add("windows/metadata/" + name, (META / name).read_bytes())
         # Collect notices from the modules linked into this specific binary.
         modules = sp.check_output(
             ["go", "list", "-deps", "-mod=readonly", "-f",

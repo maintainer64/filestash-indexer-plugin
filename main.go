@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"time"
 )
@@ -25,6 +26,11 @@ func main() {
 }
 
 func run(args []string) error {
+	if len(args) > 0 && args[0] == "smart-pilot" {
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer cancel()
+		return smartPilot(ctx, args[1:], os.Stdout)
+	}
 	if len(args) > 0 && args[0] == "previews" {
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 		defer cancel()
@@ -51,6 +57,7 @@ func run(args []string) error {
 	port := opts.Int("port", 8335, "loopback API port")
 	metricsPort := opts.Int("metrics-port", 0, "optional loopback port for aggregate Prometheus metrics")
 	mcpPort := opts.Int("mcp-port", 0, "optional loopback MCP port (independent scoped credentials)")
+	smartCache := opts.String("smart-cache", "", "private thumbnails-v1 directory (defaults to --mcp-cache)")
 	mcpCache := opts.String("mcp-cache", "", "optional absolute path to a private Filestash thumbnail cache")
 	watch := opts.Bool("watch", nativeWatch && args[0] == "serve", "Windows recursive notifications with SQLite queue")
 	legacy := opts.Duration("interval", 0, "deprecated, ignored (no scheduled scans)")
@@ -113,6 +120,25 @@ func run(args []string) error {
 		}
 		return json.NewEncoder(os.Stdout).Encode(stats)
 	}
+	if *smartCache == "" {
+		*smartCache = *mcpCache
+	}
+	if *smartCache != "" {
+		cache, err := canonical(*smartCache)
+		if err != nil {
+			return err
+		}
+		for _, dir := range []string{c.root.Name(), filepath.Dir(c.smartDir)} {
+			if within(dir, cache) || within(cache, dir) {
+				return errors.New("smart cache must be separate from root and state")
+			}
+		}
+		c.smart.cache, err = os.OpenRoot(cache)
+		if err != nil {
+			return err
+		}
+		defer c.smart.cache.Close()
+	}
 	if *mcpPort != 0 {
 		closeMCP, err := c.startMCP(*mcpPort, *mcpCache, *state)
 		if err != nil {
@@ -142,6 +168,8 @@ func (c *catalog) serve(parent context.Context, token string, port int, watch bo
 	}
 	ctx, cancel := context.WithCancel(parent)
 	srv := http.Server{Handler: c.api(token, admin), ReadTimeout: 10 * time.Second, ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 80 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16384}
+	stopSmart := c.startSmart(ctx)
+	defer stopSmart()
 	liveDone := make(chan struct{})
 	go func() { defer close(liveDone); c.liveWorker(ctx) }()
 	done := make(chan struct{})

@@ -25,7 +25,21 @@
 .catalog-admin [role=status].error { border-color: var(--error); }
 .catalog-admin [data-secret] input { font-family: monospace; }
 .catalog-admin [data-secret] { border-color: var(--primary); }
-.catalog-admin [data-secret][hidden] { display: none; }
+.catalog-admin [hidden] { display: none; }
+.catalog-admin [data-analysis] { margin-block: 16px; }
+.catalog-admin [data-analysis] summary { padding: 12px; cursor: pointer; border: 1px solid var(--border); border-radius: 4px; font-weight: 600; }
+.catalog-admin [data-analysis] summary small { font-variant-numeric: tabular-nums; margin-top: 6px; font-weight: 400; }
+.catalog-admin [data-analysis] a { color: inherit; text-decoration: underline; }
+.catalog-admin [data-analysis] .fields { grid-template-columns: repeat(2,minmax(0,1fr)); }
+.catalog-admin [data-smart] .permission { margin: 0; }
+.catalog-admin [data-smart] .fields ~ .permission { margin-top: 12px; }
+.catalog-admin [data-smart] legend ~ small, .catalog-admin [data-people] button { margin-top: 8px; }
+.catalog-admin [data-smart-error]:not(:empty) { margin-bottom: 8px; overflow-wrap: anywhere; color: var(--error); }
+.catalog-admin [data-people] select { display: block; width: 100%; margin-block: 6px; cursor: pointer; }
+.catalog-admin #indexed-places { display: flex; flex-wrap: wrap; gap: 8px 16px; max-height: 15rem; overflow: auto; margin-top: 12px; font-size: .9rem; }
+.catalog-admin #indexed-places a { overflow-wrap: anywhere; }
+.catalog-admin #indexed-places small { width: 100%; }
+.catalog-admin [data-analysis] [hidden] { display: none; }
 .catalog-admin[aria-busy] button, .catalog-admin fieldset:disabled {
     opacity: .55;
     pointer-events: none;

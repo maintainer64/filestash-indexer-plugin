@@ -72,7 +72,13 @@ func CatalogAdmin(endpoint string) core.HandlerFunc {
 		keyFile := catalogAdminFile
 		target := "http://127.0.0.1:8335/v1/admin/" + endpoint
 		switch endpoint {
-		case "mcp", "settings":
+		case "places":
+			if r.Method != http.MethodGet {
+				w.Header().Set("Allow", "GET")
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+		case "mcp", "settings", "smart", "people":
 		case "immich":
 			// The phone gateway has a separate loopback listener and credential.
 			keyFile = immichAdminFile

@@ -47,6 +47,8 @@ func TestCatalogConsole(t *testing.T) {
 		data := `{"token":"fsi_sample"}`
 		if r.URL.Path == "/v1/admin/cache" {
 			data = `{"clear":true}`
+		} else if r.URL.Path == "/v1/admin/smart" || r.URL.Path == "/v1/admin/people" || r.URL.Path == "/v1/admin/places" {
+			data = `{"ok":true}`
 		} else if r.URL.Path != "/v1/admin/mcp" {
 			t.Fatal("unexpected route")
 		}
@@ -103,8 +105,33 @@ func TestCatalogConsole(t *testing.T) {
 		t.Fatal("clear failed")
 	}
 
+	for _, resource := range []string{"smart", "people"} {
+		before := n
+		send(resource, origin, "{}", false, loop)
+		send(resource, "https://elsewhere.invalid", "{}", true, loop)
+		send(resource, origin, "{}", true, "192.0.2.20")
+		send(resource, origin, "{", true, loop)
+		if n != before {
+			t.Fatal("unsafe smart request", resource)
+		}
+		get := request("GET", resource, "", "", true, loop)
+		post := send(resource, origin, "{}", true, loop)
+		if n != before+2 || get.Code != 200 || post.Code != 200 || get.Body.String() != `{"ok":true}` || post.Body.String() != get.Body.String() {
+			t.Fatal("smart proxy", resource, get.Code, post.Code)
+		}
+	}
+
+	request("GET", "places", "", "", false, loop)
+	request("GET", "places", "", "", true, "192.0.2.20")
+	if w := send("places", origin, "{}", true, loop); w.Code != 405 || n != 6 {
+		t.Fatal("places must be admin-only and read-only")
+	}
+	if w := request("GET", "places", "", "", true, loop); w.Code != 200 || n != 7 || w.Body.String() != `{"ok":true}` {
+		t.Fatal("places unavailable")
+	}
+
 	// Never fall back to the indexer's credential when the phone key is missing.
-	if w := request("GET", "immich", "", "", true, loop); w.Code != 503 || n != 2 {
+	if w := request("GET", "immich", "", "", true, loop); w.Code != 503 || n != 7 {
 		t.Fatal("missing Immich key")
 	}
 	if err := os.WriteFile(immichAdminFile, []byte(phoneKey+"\r\n"), 0600); err != nil {

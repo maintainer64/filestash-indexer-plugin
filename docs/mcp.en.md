@@ -6,6 +6,8 @@ The built-in Model Context Protocol (MCP) server lets a local assistant search a
 
 Start with metadata only. For example, a client with access to `Photos/Trips` can answer “Which photos in Sea have identical copies?” without opening the original files. You can grant thumbnail access or full file reads separately.
 
+[Photo analysis](smart.md) adds three independent `mcp issue` flags. Use `--faces` for group IDs and names, `--locations` for EXIF and exact GPS coordinates, and `--semantic` for tags and perceptual similarity. Existing tokens receive none of these grants. The corresponding `search_files` filters are `person`, `person_name`, `place`, `smart` and `similar`. Use a path relative to the permitted folder for `similar`.
+
 ## 1. Start a local server
 
 Choose a small existing test library. The examples use `ExampleArchive` under your home directory with a `Photos/Trips` subfolder. Replace these paths with yours. The indexer needs read access to the library and write access to the parent of the new private state directory. Use absolute paths and keep these directories outside one another.

@@ -33,6 +33,9 @@ type record struct {
 }
 
 type thumbStore struct {
+	analysis                      atomic.Bool
+	metadata                      atomic.Uint32
+	exif                          chan exifPhoto
 	mu                            sync.Mutex
 	dir                           *os.Root
 	entries                       map[string]*list.Element

@@ -67,14 +67,15 @@ func page(q url.Values) (limit, offset int, err error) {
 }
 
 func (c *catalog) list(ctx context.Context, q url.Values) (any, error) {
-	return c.queryPage(ctx, q, "", q.Get("live") == "1")
+	return c.queryPage(ctx, q, "", q.Get("live") == "1", c.smartSettings())
 }
 
 // scope is trusted, slash-terminated and never comes from a query parameter.
 // Resolve filters below it before pagination and return only relative names.
 func (c *catalog) filePage(ctx context.Context, q url.Values, scope string) ([]file, error) {
 	// Scoped MCP queries always return ordinary files, never companion paths or stamps.
-	return c.queryPage(ctx, q, scope, false)
+	grant, _ := ctx.Value(grantContextKey{}).(mcpGrant)
+	return c.queryPage(ctx, q, scope, false, smartForGrant(c.smartSettings(), grant))
 }
 
 type motionFile struct {
@@ -95,7 +96,10 @@ const pagePairs = `WITH moved AS MATERIALIZED (SELECT path FROM dirty WHERE tree
  AND NOT EXISTS(SELECT 1 FROM moved WHERE instr(p.path,path||'/')=1 OR instr(v.path,path||'/')=1)
  ) `
 
-func (c *catalog) queryPage(ctx context.Context, q url.Values, scope string, live bool) ([]file, error) {
+func (c *catalog) queryPage(ctx context.Context, q url.Values, scope string, live bool, smart smartConfig) ([]file, error) {
+	if smart.PauseBusy && smart.enabled() {
+		c.smart.busyUntil.Store(time.Now().Add(3 * time.Second).UnixMilli())
+	}
 	limit, offset, e := page(q)
 	if e != nil {
 		return nil, e
@@ -184,11 +188,21 @@ func (c *catalog) queryPage(ctx context.Context, q url.Values, scope string, liv
 			args = append(args, t.UnixMilli())
 		}
 	}
+	filters, bind, err := smartFilters(q, scope, smart)
+	if err != nil {
+		return nil, err
+	}
+	condition += filters
+	args = append(args, bind...)
 	args = append(args, limit, offset)
 	fields := "path,kind,size,created,modified"
+	projection := smartProjection(smart)
+	if projection != "" {
+		fields += ",thumb"
+	}
 	// A backend with its own access rules or explicit upload links needs
 	// both directions to decide which clips it can safely collapse.
-	unfiltered := (q.Get("kind") == "" || q.Get("kind") == "all") &&
+	unfiltered := filters == "" && (q.Get("kind") == "" || q.Get("kind") == "all") &&
 		strings.TrimSpace(q.Get("q")) == "" && q.Get("from") == "" && q.Get("until") == ""
 	companions := live && unfiltered && q.Get("companions") == "1"
 	// Collapse before pagination, but enrich only the page. Joining every
@@ -210,6 +224,13 @@ func (c *catalog) queryPage(ctx context.Context, q url.Values, scope string, liv
 		}
 		query = pagePairs + "SELECT " + fields + " FROM (" + query + ") f" + join + sorting
 	}
+	if projection != "" {
+		query = "SELECT f.*," + projection + " FROM (" + query + ") f"
+		if smart.EXIF {
+			query += " LEFT JOIN smart_exif e ON e.thumb=f.thumb"
+		}
+		query += sorting
+	}
 	rows, e := c.db.QueryContext(ctx, query, args...)
 	if e != nil {
 		return nil, e
@@ -220,15 +241,32 @@ func (c *catalog) queryPage(ctx context.Context, q url.Values, scope string, liv
 		var v file
 		var motion, still motionFile
 		columns := []any{&v.Path, &v.Kind, &v.Size, &v.Created, &v.Modified}
+		var data string
+		if projection != "" {
+			columns = append(columns, &v.thumb)
+		}
 		if live {
 			columns = append(columns, &v.stamp, &motion.Path, &motion.Size, &motion.Modified)
 		}
 		if companions {
 			columns = append(columns, &still.Path, &still.Size, &still.Modified)
 		}
+		if projection != "" {
+			columns = append(columns, &data)
+		}
 		if e := rows.Scan(columns...); e != nil {
 			return nil, e
 		}
+		if data != "" {
+			var info smartInfo
+			if err := json.Unmarshal([]byte(data), &info); err != nil {
+				return nil, err
+			}
+			if !info.empty() {
+				v.Smart = &info
+			}
+		}
+		v.thumb = ""
 		if still.Path != "" && path.Dir(v.Path) == path.Dir(still.Path) {
 			v.LiveStill = &still
 		}
@@ -294,7 +332,8 @@ func (c *catalog) api(token string, admin adminAPI) http.Handler {
 			return
 		}
 		ack := r.URL.Path == "/v1/thumbnails/ack" && r.Method == http.MethodPost
-		if r.Method != http.MethodGet && !ack {
+		exif := r.URL.Path == "/v1/thumbnails/exif" && r.Method == http.MethodPost
+		if r.Method != http.MethodGet && !ack && !exif {
 			w.Header().Set("Allow", "GET")
 			http.Error(w, "read only", 405)
 			return
@@ -318,6 +357,14 @@ func (c *catalog) api(token string, admin adminAPI) http.Handler {
 		switch r.URL.Path {
 		case "/v1/thumbnails":
 			out, err = c.thumbs(ctx, r)
+		case "/v1/thumbnails/exif":
+			if !exif {
+				w.Header().Set("Allow", "POST")
+				http.Error(w, "POST required", 405)
+				return
+			}
+			c.exifAPI(w, r.WithContext(ctx))
+			return
 		case "/v1/thumbnails/ack":
 			if !ack {
 				w.Header().Set("Allow", "POST")
@@ -331,7 +378,12 @@ func (c *catalog) api(token string, admin adminAPI) http.Handler {
 			out, err = c.duplicates(ctx, r.URL.Query())
 		case "/v1/status":
 			var raw string
-			err = c.db.QueryRowContext(ctx, "SELECT coalesce(report,'null') FROM library").Scan(&raw)
+			config := c.smartSettings()
+			filters, _ := json.Marshal(map[string]bool{
+				"smart": config.Semantic || config.Objects, "person": config.Faces,
+				"place": config.EXIF && config.Places, "similar": config.Similar,
+			})
+			err = c.db.QueryRowContext(ctx, `SELECT coalesce(json_set(report,'$.smart',json(?),'$.smart_filters',json(?)),'null') FROM library`, strconv.FormatBool(config.enabled()), string(filters)).Scan(&raw)
 			out = json.RawMessage(raw)
 		default:
 			http.NotFound(w, r)

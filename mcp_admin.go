@@ -76,7 +76,9 @@ func decodeClientAdmin(body io.Reader) (string, mcpGrant, error) {
 	fields := map[string]any{
 		"action": &action, "name": &g.Name, "folder": &g.Folder, "ttl_hours": &hours,
 		"previews": &g.Previews, "originals": &g.Originals,
+		"faces": &g.Faces, "locations": &g.Locations, "semantic": &g.Semantic,
 	}
+	totalFields := len(fields)
 	d := json.NewDecoder(body)
 	if tok, err := d.Token(); err != nil || tok != json.Delim('{') {
 		return "", g, badQuery
@@ -93,7 +95,7 @@ func decodeClientAdmin(body io.Reader) (string, mcpGrant, error) {
 	if tok, err := d.Token(); err != nil || tok != json.Delim('}') || d.Decode(&struct{}{}) != io.EOF || !mcpName.MatchString(g.Name) {
 		return "", g, badQuery
 	}
-	if action == "revoke" && len(fields) == 4 {
+	if action == "revoke" && len(fields) == totalFields-2 {
 		return action, g, nil
 	}
 	if action != "issue" || hours < 1 || hours > 8760 || (g.Folder != "." && !validRelative(g.Folder)) {

@@ -137,3 +137,26 @@
     .library .library-path,.library .library-full-path {font-size:.78rem}
     .library .component_thing.view-list .component_filesize {display:none}
 }
+.library [data-photo-filters] input[name="smart"] {width:13em}
+.library [data-photo-filters] input[name="person"] {width:9em}
+.library [data-photo-filters] small a {color:inherit;text-decoration:underline}
+.library [data-photo-labels] {display:flex;flex-wrap:wrap;gap:4px;min-width:0}
+.library [data-photo-labels]:empty {display:none}
+.library .library-info {margin:3px 10px 0 43px;font-size:.78rem;color:var(--light);min-width:0}
+.library .tiles .library-info {margin:3px auto;max-width:96%;width:fit-content}
+.library .library-info summary {cursor:pointer;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.library .library-info summary:hover {color:var(--color)}
+.library .library-info > div {display:flex;gap:4px;flex-wrap:wrap;padding:6px 0;overflow-wrap:anywhere}
+.library .library-info span {flex-basis:100%;user-select:text}
+.library .library-info button,.library [is="component_submenu"] .summary .action [data-photo-labels] button {
+    color:var(--color);background:var(--border);border-radius:5px;font-size:.78rem;cursor:pointer;
+    padding:4px 7px;max-width:100%;white-space:normal;overflow-wrap:anywhere;
+}
+.library .library-info button:hover {text-decoration:underline}
+.library .library-info :is(button,summary):focus-visible {outline:2px solid var(--primary)}
+@media(max-width:640px) {
+    .library [data-photo-filters] label:first-child {grid-column:1/-1}
+    .library [data-photo-filters] label {display:grid;grid-template-columns:minmax(0,1fr)}
+    .library [data-photo-filters] label input[name] {width:100%}
+    .library .library-info {margin-left:10px}
+}

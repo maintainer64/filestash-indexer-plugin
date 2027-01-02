@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	. "github.com/mickael-kerjean/filestash/server/pkg/core"
 	"github.com/mickael-kerjean/filestash/server/pkg/deployment"
@@ -31,7 +32,26 @@ var libraryHTTP = &http.Client{
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
+// Browser-visible smart metadata. Keep this allowlist separate from the
+// indexer storage types so vectors and internal keys cannot reach the UI.
+type librarySmart struct {
+	People []struct {
+		ID   int64  `json:"id"`
+		Name string `json:"name,omitempty"`
+	} `json:"people,omitempty"`
+	Tags     []string `json:"tags,omitempty"`
+	City     string   `json:"city,omitempty"`
+	Country  string   `json:"country,omitempty"`
+	Camera   string   `json:"camera,omitempty"`
+	Taken    string   `json:"taken,omitempty"`
+	Lat      *float64 `json:"lat,omitempty"`
+	Lon      *float64 `json:"lon,omitempty"`
+	Altitude *float64 `json:"altitude,omitempty"`
+	Similar  bool     `json:"similar,omitempty"`
+}
+
 type libraryFile struct {
+	Smart     *librarySmart     `json:"smart,omitempty"`
 	Path      string            `json:"path"`
 	Kind      string            `json:"kind"`
 	Size      int64             `json:"bytes"`
@@ -49,11 +69,13 @@ type libraryCopies struct {
 	Paths []string `json:"paths"`
 }
 type libraryReport struct {
-	Indexed    int64 `json:"indexed_ms"`
-	Candidates int   `json:"candidates"`
-	Checked    int   `json:"checked"`
-	Groups     int   `json:"groups"`
-	Extra      int64 `json:"extra_logical_bytes"`
+	SmartFilters map[string]bool `json:"smart_filters,omitempty"`
+	Smart        bool            `json:"smart,omitempty"`
+	Indexed      int64           `json:"indexed_ms"`
+	Candidates   int             `json:"candidates"`
+	Checked      int             `json:"checked"`
+	Groups       int             `json:"groups"`
+	Extra        int64           `json:"extra_logical_bytes"`
 
 	Completed int64 `json:"completed_ms"`
 	Files     int   `json:"files"`
@@ -125,21 +147,69 @@ func librarySession(ctx *App) bool {
 	return ctx.Backend != nil && ctx.Share.Id == "" && ctx.Session["type"] == "local" && (ctx.Session["path"] == "/" || ctx.Session["path"] == "") && permissions.CanRead(ctx)
 }
 
-func libraryVisible(ctx *App, p string, size, mtime int64) bool {
+func libraryStat(ctx *App, p string) fs.FileInfo {
 	if p == "." || !fs.ValidPath(p) || strings.ContainsAny(p, "\\:\x00") {
-		return false
+		return nil
 	}
 	full, err := PathBuilder(ctx, "/"+p)
 	if err != nil || full != "/"+p {
-		return false
+		return nil
 	}
 	for _, auth := range Hooks.Get.AuthorisationMiddleware() {
 		if auth.Ls(ctx, EnforceDirectory(path.Dir(full))) != nil || auth.Stat(ctx, full) != nil || auth.Cat(ctx, full) != nil {
-			return false
+			return nil
 		}
 	}
 	fi, err := ctx.Backend.Stat(full)
-	return err == nil && fi != nil && fi.Mode().IsRegular() && fi.Size() == size && (mtime == 0 || fi.ModTime().UnixMilli() == mtime)
+	if err != nil || fi == nil || !fi.Mode().IsRegular() {
+		return nil
+	}
+	return fi
+}
+
+func libraryVisible(ctx *App, p string, size, mtime int64) bool {
+	fi := libraryStat(ctx, p)
+	return fi != nil && fi.Size() == size && (mtime == 0 || fi.ModTime().UnixMilli() == mtime)
+}
+
+// A similarity seed must be readable by the same session as the results.
+// Filter values are data, never endpoint names, raw SQLite or paths to open.
+func librarySmartFilters(ctx *App, query, q url.Values) bool {
+	for _, name := range []string{"smart", "place", "person", "person_name", "similar"} {
+		value := query.Get(name)
+		if len(query[name]) > 1 || !utf8.ValidString(value) || strings.ContainsAny(value, "\x00\r\n") {
+			return false
+		}
+		if value == "" {
+			continue
+		}
+		switch name {
+		case "smart":
+			if len(value) > 512 || len(strings.Fields(value)) > 8 {
+				return false
+			}
+		case "person_name":
+			if len(value) > 256 || utf8.RuneCountInString(value) > 64 || strings.TrimSpace(value) == "" {
+				return false
+			}
+		case "place":
+			if len(value) > 256 {
+				return false
+			}
+		case "person":
+			n, err := strconv.ParseUint(value, 10, 53)
+			if err != nil || n == 0 {
+				return false
+			}
+			value = strconv.FormatUint(n, 10)
+		case "similar":
+			if len(value) > 4096 || libraryStat(ctx, value) == nil {
+				return false
+			}
+		}
+		q.Set(name, value)
+	}
+	return true
 }
 
 func visibleCopies(req context.Context, ctx *App, groups []libraryCopies) []libraryCopies {
@@ -243,14 +313,15 @@ func FileLibrary(ctx *App, w http.ResponseWriter, r *http.Request) {
 			for _, name := range []string{"kind", "folder", "sort", "order", "recursive", "q"} {
 				q.Set(name, query.Get(name))
 			}
-			if len(q.Get("q")) > 512 || len(q.Get("folder")) > 4096 || !libraryPeriod(query, q) {
+			if len(q.Get("q")) > 512 || len(q.Get("folder")) > 4096 || !libraryPeriod(query, q) || !librarySmartFilters(ctx, query, q) {
 				SendErrorResult(w, ErrNotValid)
 				return
 			}
 			// Keep both rows until the active pairing and access to its still
 			// are known. An upload may replace a metadata match on another page.
 			collapse := live && (q.Get("kind") == "" || q.Get("kind") == "all") &&
-				strings.TrimSpace(q.Get("q")) == "" && q.Get("from") == "" && q.Get("until") == ""
+				strings.TrimSpace(q.Get("q")) == "" && q.Get("from") == "" && q.Get("until") == "" &&
+				!q.Has("smart") && !q.Has("place") && !q.Has("person") && !q.Has("person_name") && !q.Has("similar")
 			if collapse {
 				q.Set("companions", "1")
 			}
@@ -322,6 +393,9 @@ type ThumbnailJob struct {
 	Remove   bool   `json:"remove"`
 }
 type ThumbnailBatch struct {
+	Analysis bool           `json:"analysis,omitempty"`
+	EXIF     bool           `json:"exif"`
+	Places   bool           `json:"places"`
 	CacheGiB int            `json:"cache_gib"`
 	Tasks    []ThumbnailJob `json:"tasks"`
 	Total    int64          `json:"total"`
@@ -329,6 +403,7 @@ type ThumbnailBatch struct {
 	Failed   int64          `json:"failed"`
 }
 type ThumbnailAck struct {
+	Key   string `json:"key,omitempty"`
 	ID    int64  `json:"id"`
 	State string `json:"state"`
 }
@@ -360,4 +435,9 @@ func (c *CatalogClient) Finish(ctx context.Context, done []ThumbnailAck) error {
 		return err
 	}
 	return c.request(ctx, "thumbnails/ack", nil, body, &struct{}{})
+}
+
+// Submit metadata only from the local producer. There is no browser proxy.
+func (c *CatalogClient) SubmitExif(ctx context.Context, body []byte) error {
+	return c.request(ctx, "thumbnails/exif", nil, body, &struct{}{})
 }

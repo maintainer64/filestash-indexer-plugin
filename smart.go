@@ -1,0 +1,513 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"image/jpeg"
+	"io"
+	"net/http"
+	"os"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type smartConfig struct {
+	EXIF        bool `json:"exif"`
+	Places      bool `json:"places"`
+	Faces       bool `json:"faces"`
+	Objects     bool `json:"objects"`
+	Semantic    bool `json:"semantic"`
+	Similar     bool `json:"similar"`
+	Paused      bool `json:"paused"`
+	ManualOnly  bool `json:"manual_only"`
+	PauseBusy   bool `json:"pause_busy"`
+	IntervalMS  int  `json:"interval_ms"`
+	IdleMinutes int  `json:"idle_minutes"`
+}
+
+func (s smartConfig) enabled() bool { return s.EXIF || s.Faces || s.Objects || s.Semantic || s.Similar }
+func (s smartConfig) valid() bool {
+	return s.IntervalMS >= 250 && s.IntervalMS <= 60000 && s.IdleMinutes >= 1 && s.IdleMinutes <= 60 && (!s.Places || s.EXIF)
+}
+func (s smartConfig) active(m string) bool {
+	switch m {
+	case "faces":
+		return s.Faces
+	case "objects":
+		return s.Objects
+	case "semantic":
+		return s.Semantic
+	case "similar":
+		return s.Similar
+	}
+	return false
+}
+
+type smartState struct {
+	current             atomic.Pointer[smartConfig]
+	mu                  sync.Mutex
+	cache               *os.Root
+	wake                chan struct{}
+	installing, failure string
+	ctx                 context.Context
+	wg                  sync.WaitGroup
+	busyUntil           atomic.Int64
+}
+
+func (c *catalog) smartSettings() smartConfig {
+	if p := c.smart.current.Load(); p != nil {
+		return *p
+	}
+	return smartConfig{IntervalMS: 2000, IdleMinutes: 5, PauseBusy: true}
+}
+
+// Only an acknowledgement for a newly available cache key creates work.
+// A receipt is durable across restarts, and independent of the preview LRU.
+func (c *catalog) initSmart() error {
+	c.smart.wake = make(chan struct{}, 1)
+	_, err := c.db.Exec(`
+ CREATE INDEX IF NOT EXISTS smart_dirty_tree ON dirty(path) WHERE tree=1;
+ CREATE TABLE IF NOT EXISTS smart_config (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS smart_modules(module TEXT PRIMARY KEY,version TEXT NOT NULL,active INTEGER NOT NULL);
+ CREATE TABLE IF NOT EXISTS smart_jobs(thumb TEXT NOT NULL,module TEXT NOT NULL,version TEXT NOT NULL,
+ state TEXT NOT NULL CHECK(state IN ('pending','done','missing','failed')), PRIMARY KEY(thumb,module));
+ CREATE INDEX IF NOT EXISTS smart_due ON smart_jobs(state,module,thumb);
+ CREATE TABLE IF NOT EXISTS smart_people(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL DEFAULT '',ignored INTEGER NOT NULL DEFAULT 0);
+ CREATE TABLE IF NOT EXISTS smart_faces(thumb TEXT NOT NULL,n INTEGER NOT NULL,person INTEGER NOT NULL,vector BLOB NOT NULL,PRIMARY KEY(thumb,n));
+ CREATE INDEX IF NOT EXISTS smart_person ON smart_faces(person,thumb);
+ CREATE TABLE IF NOT EXISTS smart_tags(thumb TEXT NOT NULL,module TEXT NOT NULL,tag TEXT NOT NULL,score REAL NOT NULL,PRIMARY KEY(thumb,module,tag));
+ CREATE INDEX IF NOT EXISTS smart_tag ON smart_tags(tag,thumb);
+ CREATE TABLE IF NOT EXISTS smart_hash(thumb TEXT PRIMARY KEY,hash INTEGER NOT NULL);
+ CREATE TABLE IF NOT EXISTS smart_vectors(thumb TEXT PRIMARY KEY,vector BLOB NOT NULL);
+ CREATE TRIGGER IF NOT EXISTS smart_removed AFTER INSERT ON previews WHEN NEW.state='remove' BEGIN
+ DELETE FROM smart_jobs WHERE thumb=NEW.key; DELETE FROM smart_tags WHERE thumb=NEW.key;
+ DELETE FROM smart_hash WHERE thumb=NEW.key; DELETE FROM smart_vectors WHERE thumb=NEW.key;
+ DELETE FROM smart_faces WHERE thumb=NEW.key;
+ END;
+ CREATE TRIGGER IF NOT EXISTS smart_removed_update AFTER UPDATE OF state ON previews WHEN NEW.state='remove' BEGIN
+ DELETE FROM smart_jobs WHERE thumb=NEW.key; DELETE FROM smart_tags WHERE thumb=NEW.key;
+ DELETE FROM smart_hash WHERE thumb=NEW.key; DELETE FROM smart_vectors WHERE thumb=NEW.key;
+ DELETE FROM smart_faces WHERE thumb=NEW.key;
+ END;`)
+	if err != nil {
+		return err
+	}
+	var raw string
+	cfg := c.smartSettings()
+	if err = c.db.QueryRow("SELECT data FROM smart_config WHERE id=1").Scan(&raw); err == nil {
+		if json.Unmarshal([]byte(raw), &cfg) != nil || !cfg.valid() {
+			return errors.New("invalid smart settings")
+		}
+	} else if err != sql.ErrNoRows {
+		return err
+	}
+	return c.setSmartSettings(cfg)
+}
+
+var smartVersions = map[string]string{"faces": "yunet23-sface8-1", "semantic": "tinyclip-u8-1", "similar": "phash-1", "objects": "nanodet-f32-1"}
+
+func (c *catalog) setSmartSettings(cfg smartConfig) error {
+	if !cfg.valid() {
+		return badQuery
+	}
+	c.smart.mu.Lock()
+	defer c.smart.mu.Unlock()
+	tx, err := c.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	raw, _ := json.Marshal(cfg)
+	_, err = tx.Exec("INSERT INTO smart_config VALUES(1,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data WHERE data<>excluded.data", string(raw))
+	if err != nil {
+		return err
+	}
+	for m, ver := range smartVersions {
+		_, err = tx.Exec(`INSERT INTO smart_modules VALUES(?,?,?) ON CONFLICT(module) DO UPDATE SET version=excluded.version,active=excluded.active WHERE version<>excluded.version OR active<>excluded.active`, m, ver, cfg.active(m))
+		if err != nil {
+			return err
+		}
+		if cfg.active(m) {
+			if _, err = tx.Exec("UPDATE smart_jobs SET state='pending',version=? WHERE module=? AND version<>?", ver, m, ver); err != nil {
+				return err
+			}
+		}
+	}
+	if err = tx.Commit(); err == nil {
+		old := c.smartSettings()
+		c.smart.current.Store(&cfg)
+		if old.Places && !cfg.Places {
+			c.clearCities()
+		}
+		wake(c.smart.wake)
+		if old != cfg {
+			wake(c.notice)
+		}
+		if old.EXIF != cfg.EXIF || old.Places != cfg.Places {
+			if cfg.Places && c.smart.ctx != nil {
+				ctx := c.smart.ctx
+				c.smart.wg.Go(func() { c.fillExifCities(ctx) })
+			}
+		}
+	}
+	return err
+}
+
+type smartStatus struct {
+	Inference  bool            `json:"inference"`
+	Cache      bool            `json:"cache"`
+	Config     smartConfig     `json:"config"`
+	Ready      map[string]bool `json:"ready"`
+	Processed  int             `json:"processed"`
+	Pending    int             `json:"pending"`
+	Failed     int             `json:"failed"`
+	Missing    int             `json:"missing"`
+	Error      string          `json:"error,omitempty"`
+	Installing string          `json:"installing,omitempty"`
+}
+
+func (c *catalog) smartStatus(ctx context.Context) (smartStatus, error) {
+	c.smart.mu.Lock()
+	s := smartStatus{Config: c.smartSettings(), Installing: c.smart.installing, Error: c.smart.failure}
+	c.smart.mu.Unlock()
+	s.Inference = runtime.GOOS == "windows" && runtime.GOARCH == "amd64"
+	s.Cache = c.smart.cache != nil
+	s.Ready = smartReady(c.smartDir)
+	if c.smart.cache == nil && (s.Config.Faces || s.Config.Objects || s.Config.Semantic || s.Config.Similar) {
+		s.Error = "cache not configured (--smart-cache)"
+	}
+	err := c.db.QueryRowContext(ctx, `SELECT count(*) FILTER(WHERE n=0),count(*) FILTER(WHERE n=3),count(*) FILTER(WHERE n=2),count(*) FILTER(WHERE n=1)
+ FROM (SELECT thumb,max(CASE state WHEN 'pending' THEN 3 WHEN 'failed' THEN 2 WHEN 'missing' THEN 1 ELSE 0 END) n
+ FROM smart_jobs JOIN smart_modules USING(module) WHERE active=1 GROUP BY thumb)`).Scan(&s.Processed, &s.Pending, &s.Failed, &s.Missing)
+	return s, err
+}
+func strictSmart(r *http.Request, v any) bool {
+	d := json.NewDecoder(r.Body)
+	d.DisallowUnknownFields()
+	return d.Decode(v) == nil && d.Decode(&struct{}{}) == io.EOF
+}
+
+func (c *catalog) smartAdmin(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	var err error
+	if r.Method == "POST" {
+		var in struct {
+			Action string       `json:"action"`
+			Module string       `json:"module"`
+			Config *smartConfig `json:"config"`
+		}
+		if !strictSmart(r, &in) || (in.Action == "") != (in.Config != nil) || (in.Action != "install" && in.Module != "") {
+			w.WriteHeader(400)
+			return
+		}
+		switch in.Action {
+		case "":
+			err = c.setSmartSettings(*in.Config)
+		case "sample":
+			err = c.smartSample(ctx)
+		case "backfill":
+			err = c.smartBackfill(ctx)
+		case "retry":
+			c.smart.mu.Lock()
+			c.smart.failure = ""
+			c.smart.mu.Unlock()
+			_, err = c.db.ExecContext(ctx, "UPDATE smart_jobs SET state='pending' WHERE state IN ('missing','failed') AND module IN(SELECT module FROM smart_modules WHERE active=1)")
+		case "install":
+			err = c.installSmart(in.Module)
+		default:
+			err = badQuery
+		}
+		if err == badQuery {
+			w.WriteHeader(400)
+			return
+		}
+		if err != nil {
+			w.WriteHeader(409)
+			return
+		}
+		wake(c.smart.wake)
+	}
+	s, err := c.smartStatus(ctx)
+	if err != nil {
+		w.WriteHeader(503)
+		return
+	}
+	_ = json.NewEncoder(w).Encode(s)
+}
+
+func (c *catalog) startSmart(parent context.Context) func() {
+	ctx, cancel := context.WithCancel(parent)
+	s := &c.smart
+	s.mu.Lock()
+	s.ctx = ctx
+	s.wg.Go(func() { c.fillExifCities(ctx) })
+	if s.cache != nil {
+		s.wg.Go(func() { c.smartWorker(ctx) })
+	}
+	s.mu.Unlock()
+	return func() { s.mu.Lock(); s.ctx = nil; cancel(); s.mu.Unlock(); s.wg.Wait() }
+}
+
+func (c *catalog) smartWorker(ctx context.Context) {
+	engine := newSmartEngine(c.smartDir)
+	defer engine.close()
+	var last time.Time
+	var throttle time.Time
+	for ctx.Err() == nil {
+		cfg := c.smartSettings()
+		if !last.IsZero() && time.Since(last) >= time.Duration(cfg.IdleMinutes)*time.Minute {
+			engine.close()
+			last = time.Time{}
+		}
+		var delay time.Duration
+		switch {
+		case cfg.Paused || !(cfg.Faces || cfg.Objects || cfg.Semantic || cfg.Similar):
+			engine.close()
+			last = time.Time{}
+		case time.Now().Before(throttle):
+			delay = max(time.Millisecond, time.Until(throttle))
+		case cfg.PauseBusy && (time.Now().UnixMilli() < c.smart.busyUntil.Load() || engine.busy()):
+			delay = 5 * time.Second
+		default:
+			worked, err := c.nextSmart(ctx, engine)
+			if err != nil {
+				delay = 10 * time.Second
+			}
+			if worked {
+				last = time.Now()
+				throttle = last.Add(time.Duration(cfg.IntervalMS) * time.Millisecond)
+				if err == nil {
+					continue
+				}
+			}
+		}
+		if delay == 0 && !last.IsZero() {
+			delay = max(time.Millisecond, time.Until(last.Add(time.Duration(cfg.IdleMinutes)*time.Minute)))
+		}
+		var timer <-chan time.Time
+		if delay > 0 {
+			timer = time.After(delay)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-c.smart.wake:
+		case <-timer:
+		}
+	}
+}
+
+func (c *catalog) nextSmart(ctx context.Context, e *smartEngine) (bool, error) {
+	var key string
+	var modules []string
+	ready := smartReady(c.smartDir)
+	for m, ok := range ready {
+		if !ok || !c.smartSettings().active(m) {
+			continue
+		}
+		var candidate string
+		err := c.db.QueryRowContext(ctx, "SELECT thumb FROM smart_jobs WHERE state='pending' AND module=? ORDER BY thumb LIMIT 1", m).Scan(&candidate)
+		if err != nil && err != sql.ErrNoRows {
+			return false, err
+		}
+		if candidate != "" && (key == "" || candidate < key) {
+			key = candidate
+		}
+	}
+	if key == "" {
+		return false, nil
+	}
+	rows, err := c.db.QueryContext(ctx, "SELECT module FROM smart_jobs WHERE thumb=? AND state='pending'", key)
+	if err != nil {
+		return false, err
+	}
+	for rows.Next() {
+		var m string
+		if err = rows.Scan(&m); err != nil {
+			rows.Close()
+			return false, err
+		}
+		if ready[m] && c.smartSettings().active(m) {
+			modules = append(modules, m)
+		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return false, err
+	}
+	raw, readErr := readSmartThumb(c.smart.cache, key)
+	var pic *smartImage
+	if readErr == nil {
+		img, err := jpeg.Decode(bytes.NewReader(raw))
+		if err == nil {
+			pic = smartPixels(img)
+		}
+	}
+	for _, m := range modules {
+		cfg := c.smartSettings()
+		if cfg.Paused || !cfg.active(m) || ctx.Err() != nil {
+			break
+		}
+		state := "done"
+		var out smartResult
+		if pic == nil {
+			state = "missing"
+		} else if out, err = e.analyze(pic, m); err != nil {
+			state = "failed"
+			c.smart.mu.Lock()
+			c.smart.failure = m + ": analysis failed"
+			c.smart.mu.Unlock()
+		}
+		if err = c.storeSmart(ctx, key, m, state, out); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+func (c *catalog) storeSmart(ctx context.Context, key, m, state string, r smartResult) error {
+	tx, err := c.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `UPDATE smart_jobs SET state=? WHERE thumb=? AND module=? AND state='pending' AND version=?
+ AND EXISTS(SELECT 1 FROM smart_modules WHERE module=? AND active=1)
+ AND EXISTS(SELECT 1 FROM files WHERE thumb<>'' AND thumb=? AND kind='photo')`, state, key, m, smartVersions[m], m, key)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil
+	}
+	if state == "done" {
+		switch m {
+		case "faces":
+			err = storeFaces(ctx, tx, key, r.faces)
+		case "similar":
+			_, err = tx.ExecContext(ctx, "INSERT OR REPLACE INTO smart_hash VALUES(?,?)", key, r.hash)
+		case "semantic", "objects":
+			if m == "semantic" {
+				_, err = tx.ExecContext(ctx, "INSERT OR REPLACE INTO smart_vectors VALUES(?,?)", key, packVector(r.vector))
+			}
+			if err == nil {
+				_, err = tx.ExecContext(ctx, "DELETE FROM smart_tags WHERE thumb=? AND module=?", key, m)
+			}
+			for tag, score := range r.tags {
+				if err != nil {
+					break
+				}
+				_, err = tx.ExecContext(ctx, "INSERT INTO smart_tags VALUES(?,?,?,?)", key, m, tag, score)
+			}
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (c *catalog) placesAdmin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		w.WriteHeader(405)
+		return
+	}
+	if cfg := c.smartSettings(); !cfg.EXIF || !cfg.Places {
+		w.WriteHeader(403)
+		return
+	}
+	type place struct {
+		City    string `json:"city"`
+		Country string `json:"country"`
+		Count   int    `json:"count"`
+	}
+	places := []place{}
+	// A Live Photo has a still and a MOV. Only the still carries this record.
+	rows, err := c.db.QueryContext(r.Context(), `SELECT e.city,e.country,count(*) FROM files f JOIN smart_exif e ON e.thumb=f.thumb
+ WHERE f.kind='photo' AND e.city<>'' AND `+cleanSmart("f")+` GROUP BY e.country,e.city ORDER BY count(*) DESC,e.country,e.city LIMIT 1001`)
+	if err != nil {
+		w.WriteHeader(503)
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var p place
+		if err = rows.Scan(&p.City, &p.Country, &p.Count); err != nil {
+			w.WriteHeader(503)
+			return
+		}
+		places = append(places, p)
+	}
+	if rows.Err() != nil {
+		w.WriteHeader(503)
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"places": places[:min(len(places), 1000)], "truncated": len(places) > 1000})
+}
+
+// Manual operation only. The portable 'previews' command writes a private
+// cache without changing the catalog. Include its keys alongside receipts
+// from the Windows producer. Never ask the producer to regenerate anything.
+// Use the same stable ordering as smart-pilot. Limit unique thumbnails before
+// joining modules, so all selected models see the same set. No directory walk.
+func (c *catalog) smartSample(ctx context.Context) error {
+	if c.smart.cache == nil {
+		return errors.New("missing thumbnail cache")
+	}
+	_, err := c.db.ExecContext(ctx, `WITH sample AS MATERIALIZED (
+ SELECT DISTINCT thumb FROM files WHERE thumb<>'' AND kind='photo'
+ AND EXISTS(SELECT 1 FROM previews WHERE key=files.thumb AND state='ready')
+ ORDER BY thumb LIMIT 500)
+ INSERT INTO smart_jobs(thumb,module,version,state)
+ SELECT thumb,module,version,'pending' FROM sample CROSS JOIN smart_modules WHERE active=1
+ ON CONFLICT(thumb,module) DO UPDATE SET state='pending',version=excluded.version
+ WHERE smart_jobs.state='missing' OR smart_jobs.version<>excluded.version`)
+	return err
+}
+
+func (c *catalog) smartBackfill(ctx context.Context) error {
+	if c.smart.cache == nil {
+		return errors.New("missing thumbnail cache")
+	}
+	dir, err := c.smart.cache.Open(".")
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	var keys []string
+	for {
+		names, e := dir.Readdirnames(1024)
+		if e != nil && e != io.EOF {
+			return e
+		}
+		for _, name := range names {
+			if previewKey.MatchString(name) {
+				keys = append(keys, name)
+			}
+		}
+		if e == io.EOF {
+			break
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	raw, err := json.Marshal(keys)
+	if err != nil {
+		return err
+	}
+	_, err = c.db.ExecContext(ctx, `WITH available(key) AS (
+ SELECT key FROM previews WHERE state='ready' UNION SELECT value FROM json_each(?) WHERE type='text')
+ INSERT INTO smart_jobs(thumb,module,version,state)
+ SELECT key,module,version,'pending' FROM available CROSS JOIN smart_modules
+ WHERE active=1 AND EXISTS(SELECT 1 FROM files WHERE thumb<>'' AND thumb=key AND kind='photo')
+ ON CONFLICT(thumb,module) DO UPDATE SET state='pending',version=excluded.version WHERE smart_jobs.state='missing' OR smart_jobs.version<>excluded.version`, string(raw))
+	return err
+}

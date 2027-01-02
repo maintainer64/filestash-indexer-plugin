@@ -157,8 +157,9 @@ func serve(r io.ReadCloser, w *http.ResponseWriter, req *http.Request, size int,
 			order = append(order, k)
 		}
 	}
-	if name != "" {
-		c.remember(f, mime, name, result, false)
+	if name != "" && c.remember(f, mime, name, result, false) {
+		c.queueExif(name, mime, data)
+		c.notifyCached(name)
 	}
 	images.change(func(t *totals) { t.Bytes = int64(used); t.Items = int64(len(cache)) })
 	n := jpegHeader(w, req, result)

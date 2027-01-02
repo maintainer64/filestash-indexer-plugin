@@ -39,9 +39,11 @@ func TestCatalogConsoleRestrictedOrigin(t *testing.T) {
 			t.Fatal("missing request header accepted")
 		}
 	}
-	w := httptest.NewRecorder()
-	CatalogAdmin("mcp")(nil, w, httptest.NewRequest(http.MethodGet, "/admin/api/catalog/mcp", nil))
-	if w.Code != http.StatusForbidden {
-		t.Fatal("browser guard", w.Code)
+	for _, resource := range []string{"mcp", "smart", "people", "places"} {
+		w := httptest.NewRecorder()
+		CatalogAdmin(resource)(nil, w, httptest.NewRequest(http.MethodGet, "/admin/api/catalog/"+resource, nil))
+		if w.Code != http.StatusForbidden {
+			t.Fatal("browser guard", resource, w.Code)
+		}
 	}
 }

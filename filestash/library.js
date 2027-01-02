@@ -131,11 +131,29 @@ function shell(copies) {
             <div class="component_submenu container filters" ${copies ? "hidden" : ""}>
                 <div class="action left" data-kinds></div>
                 <div class="action right">
+                    <button data-photos aria-expanded="false" aria-controls="photo-filters" hidden>${tr("On photos", "На снимке")}</button>
                     <button data-period aria-expanded="false" aria-controls="library-dates">${tr("Dates", "Период")}</button>
                     <button data-direction></button>
                     <button data-deep title="${tr("Include subfolders", "Включая подпапки")}">${tr("Subfolders", "С подпапками")}</button>
                 </div>
             </div>
+            <form id="photo-filters" class="component_submenu container dates" data-photo-filters hidden autocomplete="off">
+                <label>${tr("Scene or tag", "Сюжет или метка")}
+                    <input name="smart" type="text" maxlength="120" placeholder="${tr("beach", "пляж")}">
+                </label>
+                <label>${tr("City or country", "Город или страна")}
+                    <input name="place" type="text" maxlength="64" placeholder="${tr("Istanbul", "Стамбул")}">
+                </label>
+                <label>${tr("Name or number", "Имя или номер")}
+                    <input name="person" type="text" maxlength="64" placeholder="#12">
+                </label>
+                <div class="action right">
+                    <button type="submit">${tr("Apply", "Применить")}</button>
+                    <button type="button" data-clear-photos>${tr("Clear", "Сбросить")}</button>
+                </div>
+                <small>${tr("Select a person, a location or a tag in the details under a photo to filter the feed.", "Нажмите на имя, место или метку в сведениях под снимком для поиска по всей ленте.")}</small>
+                <small>${tr("Nearest towns based on", "Ближайшие города по данным")} <a target="_blank" rel="noopener noreferrer" href="https://www.geonames.org/">GeoNames</a> (<a target="_blank" rel="noopener noreferrer" href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>)</small>
+            </form>
             <form id="library-dates" class="component_submenu container dates" data-dates hidden>
                 <select data-time-field name="time_field" aria-label="${tr("Date field", "По какой дате отбирать файлы")}">
                     <option value="created">${tr("Created", "Дата создания")}</option>
@@ -154,6 +172,7 @@ function shell(copies) {
                 <div class="action left">
                     <button data-all hidden>${tr("All folders", "Все папки")}</button>
                     <span data-period-label hidden></span>
+                    <div data-photo-labels></div>
                     <span data-report aria-live="polite"></span>
                 </div>
                 <div class="action right">
@@ -268,6 +287,116 @@ export function renderLibrary(render) {
         if (!field.value) field.value = "created";
         if (from.validity.valid && until.validity.valid && (!until.value || from.value <= until.value)) period = readPeriod();
     }
+    const photoForm = find("photo-filters"), photoButton = find("photos");
+    const photoFields = photoForm.elements;
+    let filters = {};
+    if (!copies) {
+        for (const [key, max] of [["smart",120],["place",64],["person",16],["person_name",64],["similar",4096]]) {
+            const value = initial.get(key);
+            if (!value || value.length > max || /[\x00\r\n]/.test(value)) continue;
+            if (key === "person" && (!/^\d+$/.test(value) || !Number.isSafeInteger(+value) || +value < 1)) continue;
+            if (key === "smart" && value.trim().split(/\s+/).length > 8) continue;
+            filters[key] = value;
+        }
+    }
+    function showPhotos(show) {
+        photoButton.setAttribute("aria-expanded", String(show));
+        photoForm.hidden = !show;
+        if (!show) return;
+        showDates(false);
+        for (const key of ["smart","place"]) photoFields[key].value = filters[key] || "";
+        photoFields.person.value = filters.person ? "#" + filters.person : filters.person_name || "";
+        photoFields.person.setCustomValidity("");
+        photoFields.smart.setCustomValidity("");
+        photoForm.querySelector("input:enabled")?.focus();
+    }
+    function filterPhotos(next) {
+        filters = next;
+        showPhotos(false);
+        photoButton.focus();
+        load();
+    }
+    photoButton.onclick = () => showPhotos(photoForm.hidden);
+    photoFields.person.oninput = () => photoFields.person.setCustomValidity("");
+    photoFields.smart.oninput = () => photoFields.smart.setCustomValidity("");
+    photoForm.onsubmit = e => {
+        e.preventDefault();
+        if (photoFields.smart.value.trim().split(/\s+/).length > 8) {
+            photoFields.smart.setCustomValidity(tr("Enter up to eight words.", "Введите не более восьми слов."));
+            photoFields.smart.reportValidity();
+            return;
+        }
+        const next = filters.similar ? {similar:filters.similar} : {};
+        for (const key of ["smart","place"]) {
+            if (!photoFields[key].disabled && photoFields[key].value.trim()) next[key] = photoFields[key].value.trim();
+        }
+        const person = photoFields.person.value.trim();
+        if (!photoFields.person.disabled && person) {
+            if (/^#?\d+$/.test(person)) {
+                const id = Number(person.replace(/^#/, ""));
+                if (!Number.isSafeInteger(id) || id < 1) {
+                    photoFields.person.setCustomValidity(tr("Invalid group number.", "Проверьте номер группы."));
+                    photoFields.person.reportValidity();
+                    return;
+                }
+                next.person = String(id);
+            } else next.person_name = person;
+        }
+        filterPhotos(next);
+    };
+    find("clear-photos").onclick = () => filterPhotos({});
+    function syncPhotos(q) {
+        const chips = find("photo-labels");
+        chips.replaceChildren();
+        photoButton.setAttribute("aria-pressed", String(Boolean(Object.keys(filters).length)));
+        for (const [key, value] of Object.entries(filters)) {
+            q.set(key, value);
+            const label = key === "similar" ? tr("Similar to ", "Похожие на ") + value.split("/").pop() :
+                key === "person" ? "#" + value : value;
+            const clear = el("button", label + " ×");
+            clear.title = tr("Remove filter ", "Снять фильтр ") + label;
+            clear.setAttribute("aria-label", clear.title);
+            clear.onclick = () => {
+                const next = {...filters};
+                delete next[key];
+                filterPhotos(next);
+            };
+            chips.append(clear);
+        }
+    }
+    function addMetadata(item, file) {
+        const data = file.smart;
+        if (!data) return;
+        const details = el("details");
+        details.className = "library-info";
+        const cover = [data.city, data.country].filter(Boolean).join(", ") || data.tags?.[0] || tr("Photo details", "О снимке");
+        details.append(el("summary", cover));
+        const info = el("div");
+        if (data.taken || data.camera) info.append(el("span", [data.taken, data.camera].filter(Boolean).join(" · ")));
+        if (Number.isFinite(data.lat) && Number.isFinite(data.lon)) {
+            info.append(el("span", data.lat.toFixed(6) + ", " + data.lon.toFixed(6) +
+                (Number.isFinite(data.altitude) ? " · " + Math.round(data.altitude) + tr(" m", " м") : "")));
+        }
+        function addChip(key, value, title = value) {
+            if (!value) return;
+            const button = el("button", title);
+            button.type = "button";
+            button.onclick = () => {
+                const next = {...filters, [key]:value};
+                if (key === "person") delete next.person_name;
+                filterPhotos(next);
+            };
+            info.append(button);
+        }
+        for (const {id,name} of data.people || []) addChip("person", String(id), [name, "#" + id].filter(Boolean).join(" "));
+        for (const place of [data.city, data.country]) addChip("place", place);
+        for (const tag of data.tags || []) addChip("smart", tag);
+        if (data.similar) addChip("similar", file.path, tr("Similar photos", "Похожие"));
+        if (info.childElementCount) {
+            details.append(info);
+            item.append(details);
+        }
+    }
     function dateHint() {
         find("date-hint").textContent = field.value === "filename" ?
             tr("Both dates are inclusive. Filenames must begin with YYYY-MM-DD.", "Даты включительно. Имя файла должно начинаться с ГГГГ-ММ-ДД.") :
@@ -277,6 +406,7 @@ export function renderLibrary(render) {
         dates.hidden = !show;
         periodButton.setAttribute("aria-expanded", String(show));
         if (show) {
+            showPhotos(false);
             from.value = period.from;
             until.value = period.until;
             field.value = period.time_field;
@@ -313,6 +443,8 @@ export function renderLibrary(render) {
         load();
     };
     find("clear-filters").onclick = () => {
+        filters = {};
+        showPhotos(false);
         showDates(false);
         period = defaultPeriod;
         kind = "all";
@@ -364,11 +496,12 @@ export function renderLibrary(render) {
         if (asc) q.set("order", "asc");
         if (sort !== "created") q.set("sort", sort);
         if (term.value) q.set("q", term.value);
+        syncPhotos(q);
         if (!deep) q.set("recursive", "false");
         const filtered = Boolean(period.from || period.until);
         periodButton.setAttribute("aria-pressed", String(filtered));
         find("period-label").hidden = !filtered;
-        find("clear-filters").hidden = copies || !(filtered || term.value || kind !== "all" || !deep);
+        find("clear-filters").hidden = copies || !(filtered || Object.keys(filters).length || term.value || kind !== "all" || !deep);
         if (filtered) {
             const labels = {created:tr("Created", "Дата создания"), modified:tr("Modified", "Дата изменения"), filename:tr("Filename date", "Дата в имени")};
             const day = value => ru ? value.split("-").reverse().join(".") : value;
@@ -486,6 +619,7 @@ export function renderLibrary(render) {
                 const date = sort === "modified" ? file.modified_ms : file.created_ms;
                 const item = entry(file.path, file.bytes, date, view);
                 if (file.live_video) live.attach(item, file);
+                addMetadata(item, file);
                 section.append(item);
             }
         }
@@ -500,6 +634,12 @@ export function renderLibrary(render) {
 
     function stats(s) {
         report = s;
+        const visible = ["smart", "place", "person"].filter(key => s?.smart_filters?.[key] ?? s?.smart);
+        for (const key of ["smart", "place", "person"]) {
+            photoFields[key].disabled = photoFields[key].parentElement.hidden = !visible.includes(key);
+        }
+        photoButton.hidden = copies || !visible.length;
+        if (photoButton.hidden) showPhotos(false);
         const checking = s && !s.completed_ms;
         const progress = checking ? tr("Checking ", "Сверка ") + fmt(s.checked) + tr(" of ", " из ") + fmt(s.candidates) : "";
         find("report").textContent = !s ? tr("Scanning folders…", "Идёт обход папок…") :
@@ -579,7 +719,7 @@ export function renderLibrary(render) {
         const offset = placeholder?.offset ?? nextOffset;
         const payload = copies ? {mode:"duplicates", limit, offset, snapshot} :
             {mode:"files", live:1, limit, offset, folder, kind, q:term.value.trim(), order:asc?"asc":"desc", sort, recursive:deep,
-                ...dateBounds(period)};
+                ...dateBounds(period), ...filters};
         message.replaceChildren(createElement('<component-icon name="loading"></component-icon>'));
         try {
             const batch = await api(payload, signal);
@@ -633,6 +773,11 @@ export function renderLibrary(render) {
             const s = await api({mode:"status"}, signal);
             if (signal.aborted) return;
             stats(s);
+            if (s?.smart_filters && Object.keys(filters).some(key => !s.smart_filters[key === "person_name" ? "person" : key])) {
+                paused = true;
+                message.textContent = tr("This photo filter is disabled. Reset filters to continue.", "Один из фильтров отключён. Сбросьте фильтры для продолжения.");
+                return;
+            }
             schedule(signal);
             if (!s) {message.textContent = tr("The list will appear automatically.", "Список появится автоматически.");return;}
             busy = false;
@@ -701,6 +846,11 @@ export function renderLibrary(render) {
     };
     page.onkeydown = e => {
         if (e.key !== "Escape" || live.stop()) return;
+        if (!photoForm.hidden) {
+            showPhotos(false);
+            photoButton.focus();
+            return;
+        }
         if (!dates.hidden) {
             showDates(false);
             periodButton.focus();

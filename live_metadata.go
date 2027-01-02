@@ -63,11 +63,11 @@ func liveContentID(r io.ReaderAt, size int64, ext string) string {
 	case ".heic", ".heif":
 		for box := range src.boxes(file) {
 			if box.kind == "meta" {
-				return src.heifID(box, file)
+				return liveTIFF(src.heifTIFF(box, file))
 			}
 		}
 	case ".jpeg", ".jpg", ".jfif":
-		return src.jpegID(size)
+		return liveTIFF(src.jpegTIFF(size))
 	}
 	return ""
 }
@@ -197,9 +197,9 @@ func (b *liveData) number(n int) int64 {
 	return v
 }
 
-func (r *liveReader) heifID(meta, file liveBox) string {
+func (r *liveReader) heifTIFF(meta, file liveBox) []byte {
 	if meta.end-meta.off < 4 {
-		return ""
+		return nil
 	}
 	meta.off += 4 // version and flags
 	var info, loc, inline liveBox
@@ -215,7 +215,7 @@ func (r *liveReader) heifID(meta, file liveBox) string {
 	}
 	id := liveExifItem(r.read(info.off, info.end-info.off))
 	if id <= 0 {
-		return ""
+		return nil
 	}
 	return r.heifLocation(r.read(loc.off, loc.end-loc.off), id, file, inline)
 }
@@ -252,14 +252,14 @@ func liveExifItem(data liveData) int64 {
 	return -1
 }
 
-func (r *liveReader) heifLocation(data liveData, id int64, file, inline liveBox) string {
+func (r *liveReader) heifLocation(data liveData, id int64, file, inline liveBox) []byte {
 	h := data.take(6)
 	if h == nil || h[0] > 2 {
-		return ""
+		return nil
 	}
 	offset, length, base, index := int(h[4]>>4), int(h[4]&15), int(h[5]>>4), int(h[5]&15)
 	if offset > 8 || length > 8 || base > 8 || index > 8 || length == 0 || (h[0] == 0 && index != 0) {
-		return ""
+		return nil
 	}
 	width := 2
 	if h[0] == 2 {
@@ -273,31 +273,31 @@ func (r *liveReader) heifLocation(data liveData, id int64, file, inline liveBox)
 		}
 		ref, start, extents := data.number(2), data.number(base), data.number(2)
 		if extents < 0 || extents > int64(len(data)/(index+offset+length)) {
-			return ""
+			return nil
 		}
 		if item != id {
 			data.take(int(extents) * (index + offset + length))
 			continue
 		}
 		if ref != 0 || method < 0 || method > 1 || start < 0 {
-			return ""
+			return nil
 		}
 		if method == 1 {
 			file = inline
 		}
 		if start > file.end-file.off {
-			return ""
+			return nil
 		}
 		var exif []byte
 		for range extents {
 			data.take(index)
 			off, n := data.number(offset), data.number(length)
 			if off < 0 || n <= 0 || off > file.end-file.off-start || n > file.end-file.off-start-off {
-				return ""
+				return nil
 			}
 			part := r.read(file.off+start+off, n)
 			if part == nil {
-				return ""
+				return nil
 			}
 			if exif == nil {
 				exif = part
@@ -309,17 +309,17 @@ func (r *liveReader) heifLocation(data liveData, id int64, file, inline liveBox)
 		if len(exif) >= 4 {
 			skip := binary.BigEndian.Uint32(exif)
 			if int64(skip) <= int64(len(exif)-4) {
-				return liveTIFF(exif[4+skip:])
+				return exif[4+skip:]
 			}
 		}
-		return ""
+		return nil
 	}
-	return ""
+	return nil
 }
 
-func (r *liveReader) jpegID(size int64) string {
+func (r *liveReader) jpegTIFF(size int64) []byte {
 	if size < 2 || string(r.read(0, 2)) != "\xff\xd8" {
-		return ""
+		return nil
 	}
 	for off := int64(2); size-off >= 4; {
 		h := r.read(off, 4)
@@ -335,11 +335,11 @@ func (r *liveReader) jpegID(size int64) string {
 			break
 		}
 		if h[1] == 0xe1 && n >= 8 && string(r.read(off+4, 6)) == "Exif\x00\x00" {
-			return liveTIFF(r.read(off+10, n-8))
+			return r.read(off+10, n-8)
 		}
 		off += n + 2
 	}
-	return ""
+	return nil
 }
 
 func liveByteOrder(marker []byte) binary.ByteOrder {

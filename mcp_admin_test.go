@@ -103,7 +103,7 @@ func TestMCPGrantMigration(t *testing.T) {
 	defer stop()
 	g, err := c.authenticateMCP(t.Context(), token)
 	must(t, err)
-	if g.Originals || !g.Previews || g.Folder != "Trips" {
+	if g.Originals || g.Faces || g.Semantic || g.Locations || !g.Previews || g.Folder != "Trips" {
 		t.Fatal("migration changed old permissions")
 	}
 	_, err = prepareMCP(t.Context(), c.db, true)

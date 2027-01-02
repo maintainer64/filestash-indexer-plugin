@@ -3,6 +3,7 @@ package plg_preview
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -57,6 +58,8 @@ func startStore(v *videos) {
 		fmt.Fprintln(os.Stderr, "thumbnail store unavailable, using RAM only")
 		return
 	}
+	c.exif = make(chan exifPhoto, 128)
+	go c.deliverExif()
 	persistent.Store(c)
 	go func() {
 		w := warmer{store: c, video: v, source: os.Getenv("FILESTASH_ROOT"), queue: &files.CatalogClient{}}
@@ -143,6 +146,7 @@ func (w *warmer) run() error {
 		if err != nil {
 			return err
 		}
+		w.store.setExif(initial)
 		if _, err := w.store.applyLimit(initial.CacheGiB); err != nil {
 			return err
 		}
@@ -168,6 +172,7 @@ func (w *warmer) run() error {
 	if err != nil {
 		return err
 	}
+	w.store.setExif(batch)
 	trimmed, err := w.store.applyLimit(batch.CacheGiB)
 	if trimmed {
 		w.reconciled = false
@@ -317,7 +322,7 @@ func (w *warmer) ensure(root *os.Root, item warmItem) (string, bool) {
 	if item.generation != w.store.generation.Load() || !w.store.roomForWarm() {
 		return "", false
 	}
-	var data []byte
+	var data, source []byte
 	if item.video {
 		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		defer cancel()
@@ -326,8 +331,8 @@ func (w *warmer) ensure(root *os.Root, item warmItem) (string, bool) {
 		if info.Size() > maxFile {
 			return "", false
 		}
-		source, e := io.ReadAll(io.LimitReader(f, maxFile+1))
-		if e != nil || len(source) > maxFile {
+		source, err = io.ReadAll(io.LimitReader(f, maxFile+1))
+		if err != nil || len(source) > maxFile {
 			return "", false
 		}
 		data, err = render(source, thumb, item.mime)
@@ -335,5 +340,104 @@ func (w *warmer) ensure(root *os.Root, item warmItem) (string, bool) {
 	if err != nil || !w.store.remember(f, item.mime, name, data, true) {
 		return "", false
 	}
+	if !item.video {
+		w.store.queueExif(name, item.mime, source)
+	}
 	return name, true
+}
+
+func (c *thumbStore) setExif(batch files.ThumbnailBatch) {
+	c.analysis.Store(batch.Analysis)
+	var mode uint32
+	if batch.EXIF {
+		mode = 1
+		if batch.Places {
+			mode = 2
+		}
+	}
+	c.metadata.Store(mode)
+}
+
+// Extract only after the cache has accepted this exact version, while the
+// decoder still owns its source bytes. Never queue source buffers or paths.
+func (c *thumbStore) queueExif(name, mime string, data []byte) {
+	mode := c.metadata.Load()
+	if mode == 0 || (mime != "image/jpeg" && mime != "image/heic" && mime != "image/heif" && mime != "image/tiff") {
+		return
+	}
+	p := readPhotoMetadata(data, mime, name, mode == 2)
+	select {
+	case c.exif <- p:
+	default:
+		c.warm.indexErrors.Add(1)
+	}
+}
+
+// A zero-version event contains only a cache key and never EXIF.
+func (c *thumbStore) notifyCached(key string) {
+	if !c.analysis.Load() {
+		return
+	}
+	select {
+	case c.exif <- exifPhoto{Thumb: key}:
+	default:
+		c.warm.indexErrors.Add(1)
+	}
+}
+
+func (c *thumbStore) deliverExif() {
+	// A foreground preview can precede the file notification. Retry once
+	// after the catalog settles, without delaying other ready receipts.
+	type retry struct {
+		p   exifPhoto
+		due time.Time
+	}
+	var client files.CatalogClient
+	var pending []retry
+	for {
+		var p exifPhoto
+		var wake <-chan time.Time
+		if len(pending) > 0 {
+			wake = time.After(time.Until(pending[0].due))
+		}
+		again := false
+		select {
+		case p = <-c.exif:
+		case <-wake:
+			p, again = pending[0].p, true
+			pending = pending[1:]
+		}
+		if p.Version == 0 {
+			if c.analysis.Load() {
+				ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+				err := client.Finish(ctx, []files.ThumbnailAck{{Key: p.Thumb, State: "cached"}})
+				cancel()
+				if err != nil {
+					c.warm.indexErrors.Add(1)
+				}
+			}
+			continue
+		}
+		mode := c.metadata.Load()
+		if mode == 0 {
+			continue
+		}
+		if mode < 2 {
+			p.Lat, p.Lon, p.Altitude = nil, nil, nil
+		}
+		body, err := json.Marshal(p)
+		if err != nil {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		err = client.SubmitExif(ctx, body)
+		cancel()
+		if err != nil {
+			if !again && len(pending) < cap(c.exif) {
+				pending = append(pending, retry{p, time.Now().Add(6 * time.Second)})
+			} else {
+				c.warm.indexErrors.Add(1)
+			}
+		}
+	}
 }

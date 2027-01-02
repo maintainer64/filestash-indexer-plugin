@@ -76,6 +76,12 @@ func (a adminAPI) handle(c *catalog, w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	switch r.URL.Path {
+	case "/v1/admin/smart":
+		c.smartAdmin(w, r.WithContext(ctx))
+	case "/v1/admin/places":
+		c.placesAdmin(w, r.WithContext(ctx))
+	case "/v1/admin/people":
+		c.peopleAdmin(w, r.WithContext(ctx))
 	case "/v1/admin/mcp":
 		w.Header().Set("X-MCP-Port", strconv.Itoa(a.mcpPort))
 		w.Header().Set("X-MCP-Previews", strconv.FormatBool(a.previews))

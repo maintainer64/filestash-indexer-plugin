@@ -24,6 +24,9 @@ type mcpGrant struct {
 	Folder    string `json:"folder"`
 	Previews  bool   `json:"previews"`
 	Originals bool   `json:"originals"`
+	Faces     bool   `json:"faces"`
+	Locations bool   `json:"locations"`
+	Semantic  bool   `json:"semantic"`
 	Expires   int64  `json:"expires"`
 }
 
@@ -42,8 +45,8 @@ func (c *catalog) authenticateMCP(ctx context.Context, token string) (mcpGrant, 
 	}
 	digest := sha256.Sum256([]byte(token))
 	var g mcpGrant
-	err := c.db.QueryRowContext(ctx, "SELECT name,folder,previews,originals,expires FROM mcp_clients WHERE token_hash=?", digest[:]).
-		Scan(&g.Name, &g.Folder, &g.Previews, &g.Originals, &g.Expires)
+	err := c.db.QueryRowContext(ctx, "SELECT name,folder,previews,originals,faces,locations,semantic,expires FROM mcp_clients WHERE token_hash=?", digest[:]).
+		Scan(&g.Name, &g.Folder, &g.Previews, &g.Originals, &g.Faces, &g.Locations, &g.Semantic, &g.Expires)
 	if err != nil || g.Expires <= time.Now().Unix() || !mcpName.MatchString(g.Name) || (g.Folder != "." && !validRelative(g.Folder)) {
 		return mcpGrant{}, errMCPDenied
 	}
@@ -72,6 +75,9 @@ func runMCPCommand(args []string, out io.Writer) error {
 		opts.DurationVar(&ttl, "ttl", 720*time.Hour, "credential lifetime")
 		opts.BoolVar(&g.Previews, "previews", false, "allow previews")
 		opts.BoolVar(&g.Originals, "originals", false, "allow reading original files")
+		opts.BoolVar(&g.Faces, "faces", false, "allow face groups and names")
+		opts.BoolVar(&g.Locations, "locations", false, "allow EXIF including precise coordinates")
+		opts.BoolVar(&g.Semantic, "semantic", false, "allow indexed tags and visual similarity")
 	}
 	if opts.Parse(args[1:]) != nil || opts.NArg() != 0 {
 		return errors.New("invalid mcp arguments")
@@ -129,19 +135,23 @@ func prepareMCP(ctx context.Context, db *sql.DB, create bool) (bool, error) {
 			return false, err
 		}
 	}
-	var exists, upgraded bool
-	const check = `SELECT count(*)>0, count(*) FILTER(WHERE name='originals')>0 FROM pragma_table_info('mcp_clients')`
-	if err := db.QueryRowContext(ctx, check).Scan(&exists, &upgraded); err != nil {
-		return false, err
-	}
-	if exists && !upgraded {
-		_, err := db.ExecContext(ctx, "ALTER TABLE mcp_clients ADD COLUMN originals INTEGER NOT NULL DEFAULT 0 CHECK(originals IN (0,1))")
+	// Defaults deliberately deny all future capabilities for existing keys.
+	for _, column := range []string{"originals", "faces", "locations", "semantic"} {
+		var exists, upgraded bool
+		const check = `SELECT count(*)>0, count(*) FILTER(WHERE name=?)>0 FROM pragma_table_info('mcp_clients')`
+		if err := db.QueryRowContext(ctx, check, column).Scan(&exists, &upgraded); err != nil || !exists {
+			return false, err
+		}
+		if upgraded {
+			continue
+		}
+		_, err := db.ExecContext(ctx, "ALTER TABLE mcp_clients ADD COLUMN "+column+" INTEGER NOT NULL DEFAULT 0 CHECK("+column+" IN (0,1))")
 		// A concurrent CLI or service startup may already have done the migration.
-		if err != nil && (db.QueryRowContext(ctx, check).Scan(&exists, &upgraded) != nil || !upgraded) {
+		if err != nil && (db.QueryRowContext(ctx, check, column).Scan(&exists, &upgraded) != nil || !upgraded) {
 			return false, err
 		}
 	}
-	return exists, nil
+	return true, nil
 }
 
 func listMCP(ctx context.Context, db *sql.DB) ([]mcpGrant, error) {
@@ -149,14 +159,14 @@ func listMCP(ctx context.Context, db *sql.DB) ([]mcpGrant, error) {
 	if exists, err := prepareMCP(ctx, db, false); err != nil || !exists {
 		return grants, err
 	}
-	rows, err := db.QueryContext(ctx, "SELECT name,folder,previews,originals,expires FROM mcp_clients ORDER BY name")
+	rows, err := db.QueryContext(ctx, "SELECT name,folder,previews,originals,faces,locations,semantic,expires FROM mcp_clients ORDER BY name")
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var g mcpGrant
-		if err = rows.Scan(&g.Name, &g.Folder, &g.Previews, &g.Originals, &g.Expires); err != nil {
+		if err = rows.Scan(&g.Name, &g.Folder, &g.Previews, &g.Originals, &g.Faces, &g.Locations, &g.Semantic, &g.Expires); err != nil {
 			return nil, err
 		}
 		grants = append(grants, g)
@@ -205,8 +215,8 @@ func issueMCP(ctx context.Context, db *sql.DB, g mcpGrant, path string) (string,
 		return "", err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `INSERT INTO mcp_clients(name,folder,previews,originals,expires,token_hash)
-		VALUES(?,?,?,?,?,?) ON CONFLICT(name) DO NOTHING`, g.Name, g.Folder, g.Previews, g.Originals, g.Expires, digest[:])
+	result, err := tx.ExecContext(ctx, `INSERT INTO mcp_clients(name,folder,previews,originals,faces,locations,semantic,expires,token_hash)
+		VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(name) DO NOTHING`, g.Name, g.Folder, g.Previews, g.Originals, g.Faces, g.Locations, g.Semantic, g.Expires, digest[:])
 	if err != nil {
 		return "", err
 	}

@@ -19,6 +19,9 @@ import (
 )
 
 type catalog struct {
+	smart    smartState
+	smartDir string
+	geo      exifCities
 	root     *os.Root
 	db       *sql.DB
 	observed scanState
@@ -36,6 +39,7 @@ type file struct {
 	LiveStill            *motionFile `json:"live_still,omitempty"`
 	LiveVideo            *motionFile `json:"live_video,omitempty"`
 	LiveStamp            string      `json:"live_stamp,omitempty"`
+	Smart                *smartInfo  `json:"smart,omitempty"`
 	stamp, digest, thumb string
 	duplicate            bool
 }
@@ -166,7 +170,17 @@ func (c *catalog) init(source, state string) error {
 	if err = c.initLive(); err != nil {
 		return err
 	}
-	return c.initSettings()
+	if err = c.initSettings(); err != nil {
+		return err
+	}
+	c.smartDir = filepath.Join(state, "smart")
+	if err = c.initSmart(); err != nil {
+		return err
+	}
+	if err = c.initPeople(); err != nil {
+		return err
+	}
+	return c.initExif()
 }
 func (c *catalog) close() {
 	if c.db != nil {

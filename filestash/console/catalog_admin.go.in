@@ -68,7 +68,13 @@ func CatalogAdmin(endpoint string) core.HandlerFunc {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 		switch endpoint {
-		case "mcp", "settings":
+		case "places":
+			if r.Method != http.MethodGet {
+				w.Header().Set("Allow", "GET")
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+		case "mcp", "settings", "smart", "people":
 		case "reconcile", "rebuild":
 			if r.Method != http.MethodPost {
 				w.WriteHeader(http.StatusMethodNotAllowed)

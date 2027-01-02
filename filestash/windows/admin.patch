@@ -3,7 +3,7 @@
 @@ -57,4 +57,7 @@
  	router.HandleFunc("/session", NewMiddlewareChain(admin.AdminSessionAuthenticate, middlewares)).Methods("POST")
  	middlewares = []Middleware{ApiHeaders, AdminOnly, SecureOrigin, PluginInjector}
-+	for _, resource := range []string{"settings", "mcp", "immich", "reconcile", "rebuild", "cache"} {
++	for _, resource := range []string{"settings", "mcp", "smart", "people", "places", "immich", "reconcile", "rebuild", "cache"} {
 +		router.HandleFunc("/catalog/"+resource, NewMiddlewareChain(admin.CatalogAdmin(resource), middlewares)).Methods("GET", "POST")
 +	}
  	router.HandleFunc("/config", NewMiddlewareChain(admin.PrivateConfigHandler, middlewares)).Methods("GET")

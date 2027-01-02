@@ -159,6 +159,9 @@ type thumbTask struct {
 	Remove   bool   `json:"remove,omitempty"`
 }
 type thumbBatch struct {
+	Analysis bool        `json:"analysis,omitempty"`
+	EXIF     bool        `json:"exif,omitempty"`
+	Places   bool        `json:"places,omitempty"`
 	CacheGiB int         `json:"cache_gib"`
 	Tasks    []thumbTask `json:"tasks"`
 	Total    int64       `json:"total"`
@@ -166,6 +169,7 @@ type thumbBatch struct {
 	Failed   int64       `json:"failed"`
 }
 type receipt struct {
+	Key   string `json:"key,omitempty"`
 	ID    int64  `json:"id"`
 	State string `json:"state"`
 }
@@ -248,6 +252,10 @@ func (c *catalog) thumbs(ctx context.Context, r *http.Request) (any, error) {
 		return !job.Remove && !c.settings.current.includesFile(job.Path)
 	})
 	c.settings.mu.RUnlock()
+	sc := c.smartSettings()
+	batch.Analysis = sc.Faces || sc.Objects || sc.Semantic || sc.Similar
+	batch.EXIF = sc.EXIF
+	batch.Places = sc.EXIF && sc.Places
 	return batch, err
 }
 
@@ -267,7 +275,21 @@ func (c *catalog) ack(ctx context.Context, r *http.Request) (any, error) {
 	}
 	defer tx.Rollback()
 	for _, v := range done {
-		if v.ID <= 0 {
+		// A foreground preview can repopulate a key after LRU eviction.
+		// It has no warmer receipt ID and cannot acknowledge a different job.
+		if v.State == "cached" && v.ID == 0 && previewKey.MatchString(v.Key) {
+			_, err = tx.ExecContext(ctx, `INSERT INTO smart_jobs(thumb,module,version,state)
+ SELECT ?,module,version,'pending' FROM smart_modules WHERE active=1
+ AND NOT EXISTS(SELECT 1 FROM smart_config WHERE id=1 AND json_extract(data,'$.manual_only'))
+ AND EXISTS(SELECT 1 FROM files WHERE thumb<>'' AND thumb=? AND kind='photo')
+ ON CONFLICT(thumb,module) DO UPDATE SET state='pending',version=excluded.version
+ WHERE smart_jobs.state='missing' OR smart_jobs.version<>excluded.version`, v.Key, v.Key)
+			if err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if v.ID <= 0 || v.Key != "" {
 			return nil, badQuery
 		}
 		switch v.State {
@@ -275,6 +297,14 @@ func (c *catalog) ack(ctx context.Context, r *http.Request) (any, error) {
 			_, err = tx.ExecContext(ctx, "DELETE FROM previews WHERE id=? AND state='remove'", v.ID)
 		case "ready":
 			_, err = tx.ExecContext(ctx, "UPDATE previews SET state='ready',due=0 WHERE id=? AND state IN ('new','retry')", v.ID)
+			if err == nil {
+				_, err = tx.ExecContext(ctx, `INSERT INTO smart_jobs(thumb,module,version,state)
+ SELECT key,module,version,'pending' FROM previews CROSS JOIN smart_modules WHERE id=? AND state='ready' AND active=1
+ AND NOT EXISTS(SELECT 1 FROM smart_config WHERE id=1 AND json_extract(data,'$.manual_only'))
+ AND EXISTS(SELECT 1 FROM files WHERE thumb<>'' AND thumb=key AND kind='photo')
+ ON CONFLICT(thumb,module) DO UPDATE SET state='pending',version=excluded.version
+ WHERE smart_jobs.state='missing' OR smart_jobs.version<>excluded.version`, v.ID)
+			}
 		case "retry":
 			_, err = tx.ExecContext(ctx, "UPDATE previews SET state='retry',due=? WHERE id=? AND state IN ('new','retry')", time.Now().Add(24*time.Hour).UnixMilli(), v.ID)
 		case "missing":
@@ -287,6 +317,7 @@ func (c *catalog) ack(ctx context.Context, r *http.Request) (any, error) {
 		}
 	}
 	if err = tx.Commit(); err == nil {
+		wake(c.smart.wake)
 		for _, v := range done {
 			if v.State == "missing" {
 				wake(c.notice)
