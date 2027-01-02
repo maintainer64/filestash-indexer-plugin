@@ -39,17 +39,18 @@ func newRankingClient(c *catalogReader, path string, port int) (*rankingClient, 
 	if !filepath.IsAbs(path) || port < 1 || port > 65535 {
 		return nil, os.ErrInvalid
 	}
-	canonical, err := filepath.EvalSymlinks(path)
+	f, canonical, err := openRankingKey(path)
 	if err != nil {
 		return nil, err
 	}
+	defer f.Close()
 	for _, p := range []string{c.root.Name(), c.thumbs.Name()} {
 		rel, e := filepath.Rel(strings.ToLower(p), strings.ToLower(canonical))
 		if e == nil && filepath.IsLocal(rel) {
 			return nil, os.ErrInvalid
 		}
 	}
-	token, err := readAdminToken(path)
+	token, err := readTokenContents(f)
 	if err != nil {
 		return nil, err
 	}

@@ -5,6 +5,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 
@@ -62,4 +63,18 @@ func catalogVersion(f *os.File) (string, int64, error) {
 		return "", 0, os.ErrInvalid
 	}
 	return fmt.Sprintf("%x:%x:%x", st.Dev, st.Ino, st.Ctim.Nano()), catalogCreated(&st), nil
+}
+
+func openRankingKey(path string) (*os.File, string, error) {
+	dir, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		return nil, "", err
+	}
+	parent, err := catalogDir(dir)
+	if err != nil {
+		return nil, "", err
+	}
+	defer parent.Close()
+	f, err := catalogOpen(parent, filepath.Base(path))
+	return f, filepath.Join(dir, filepath.Base(path)), err
 }

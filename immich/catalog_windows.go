@@ -147,3 +147,29 @@ func catalogVersion(f *os.File) (string, int64, error) {
 	return fmt.Sprintf("%x:%x:%x:%x", info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow, basic.Changed),
 		info.CreationTime.Nanoseconds() / 1e6, nil
 }
+
+// EvalSymlinks enumerates parent directories on Windows. The service can
+// traverse the key directory and read this file, but cannot list its siblings.
+// Validate the final path and read the credential through the same handle.
+func openRankingKey(path string) (*os.File, string, error) {
+	if len(filepath.VolumeName(path)) != 2 || path != filepath.Clean(path) || strings.Contains(path[2:], ":") {
+		return nil, "", os.ErrInvalid
+	}
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, "", err
+	}
+	h, err := windows.CreateFile(name, windows.FILE_GENERIC_READ, windows.FILE_SHARE_READ, nil,
+		windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return nil, "", err
+	}
+	var info windows.ByHandleFileInformation
+	if windows.GetFileInformationByHandle(h, &info) != nil || info.NumberOfLinks != 1 ||
+		info.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_DEVICE) != 0 ||
+		!catalogExact(h, path) {
+		windows.CloseHandle(h)
+		return nil, "", os.ErrInvalid
+	}
+	return os.NewFile(uintptr(h), path), path, nil
+}

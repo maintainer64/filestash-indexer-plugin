@@ -77,3 +77,29 @@ func TestSharedPhotoCatalog(t *testing.T) {
 		t.Fatal("pending directory move")
 	}
 }
+
+func TestRankingKeyIsPrivateAndRegular(t *testing.T) {
+	f := newCatalogFixture(t)
+	c := f.reader()
+	key := []byte(strings.Repeat("a", 64))
+	for _, root := range []string{f.root, f.thumbs} {
+		file := filepath.Join(root, "rank.token")
+		catalogMust(t, os.WriteFile(file, key, 0600))
+		if _, err := newRankingClient(c, file, 8335); err == nil {
+			t.Fatal("accepted a key in a public directory")
+		}
+	}
+	file := filepath.Join(filepath.Dir(f.file), "rank.token")
+	catalogMust(t, os.WriteFile(file, key, 0600))
+	catalogMust(t, os.Link(file, file+".copy"))
+	if _, err := newRankingClient(c, file, 8335); err == nil {
+		t.Fatal("accepted a key with a second hard link")
+	}
+	catalogMust(t, os.Remove(file+".copy"))
+	for _, bad := range []string{"short", strings.Repeat("k", 257), string(key) + " " + string(key)} {
+		catalogMust(t, os.WriteFile(file, []byte(bad), 0600))
+		if _, err := newRankingClient(c, file, 8335); err == nil {
+			t.Fatal("accepted invalid key")
+		}
+	}
+}

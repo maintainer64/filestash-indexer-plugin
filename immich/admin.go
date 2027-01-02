@@ -97,9 +97,22 @@ func readAdminToken(file string) (string, error) {
 	if err != nil || !st.Mode().IsRegular() || catalogLink(st) || st.Size() > 256 {
 		return "", os.ErrInvalid
 	}
-	b, err := os.ReadFile(file)
+	f, err := os.Open(file)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	return readTokenContents(f)
+}
+
+func readTokenContents(f *os.File) (string, error) {
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || catalogLink(st) || st.Size() > 256 {
+		return "", os.ErrInvalid
+	}
+	b, err := io.ReadAll(io.LimitReader(f, 257))
 	key := strings.TrimSpace(string(b))
-	if err != nil || len(key) < 32 || strings.ContainsAny(key, " \r\n\t") {
+	if err != nil || len(b) > 256 || len(key) < 32 || strings.ContainsAny(key, " \r\n\t") {
 		return "", os.ErrInvalid
 	}
 	return key, nil
