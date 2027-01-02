@@ -913,3 +913,23 @@ index 95e346d432309220194ce5baabd0c84f3c5cb62c..5755bece9605253350fd67136a3d7bba
  	router.HandleFunc("/ls", NewMiddlewareChain(files.FileLs, middlewares)).Methods("GET")
  	router.HandleFunc("/mv", NewMiddlewareChain(files.FileMv, middlewares)).Methods("POST")
  	router.HandleFunc("/rm", NewMiddlewareChain(files.FileRm, middlewares)).Methods("POST")
+diff --git a/public/assets/pages/connectpage/ctrl_poweredby.js b/public/assets/pages/connectpage/ctrl_poweredby.js
+index e5f83dbc9f8a4506bc5ce5384997caecc10e00d4..44bf7a2bb27b04bb093c6e57d4acb4a9a18c9e04 100644
+--- a/public/assets/pages/connectpage/ctrl_poweredby.js
++++ b/public/assets/pages/connectpage/ctrl_poweredby.js
+@@ -15,4 +15,5 @@ export default async function(render) {
+         <div class="component_poweredbyfilestash">
+             ${t("Powered by")} <strong><a href="https://www.filestash.app">Filestash</a></strong>
++            · <strong><a href="/source.zip" download="filestash-source.zip">Исходный код</a></strong>
+             <style>
+                 .component_poweredbyfilestash{
+diff --git a/server/pkg/frontend/static/about.html b/server/pkg/frontend/static/about.html
+index b844a1bc4d62fba618ee9b0b133d22dc707e49d5..f531e7e3eb2af6b2b158f4c5cd64c78039602b27 100644
+--- a/server/pkg/frontend/static/about.html
++++ b/server/pkg/frontend/static/about.html
+@@ -5,4 +5,5 @@
+     <tr> <td> Config hash </td> <td> {{ index .Checksum 1}} </td> </tr>
+     <tr> <td> License </td> <td> {{ .License }} </td> </tr>
++    <tr> <td> Source code </td> <td> <a href="/source.zip" download="filestash-source.zip" style="text-decoration:underline">filestash-source.zip</a> </td> </tr>
+     <tr>
+         <td> Plugins </td>

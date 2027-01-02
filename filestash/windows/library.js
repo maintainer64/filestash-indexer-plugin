@@ -89,7 +89,6 @@ export function addShortcuts(page) {
         <div class="action left library-shortcuts no-select">
             <button data-feed>Лента</button>
             <button data-copies>Дубликаты</button>
-            <a href="/source.zip" download="filestash-source.zip" class="library-source">Исходники</a>
         </div>
     `);
     const feed = links.querySelector("[data-feed]");

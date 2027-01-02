@@ -16,7 +16,7 @@ py -3 .\windows-bin\install_ffmpeg.py .\windows-bin
 
 For a managed installation, pass an existing protected tools directory to the installer and set `FILESTASH_FFMPEG` to the absolute path of its `ffmpeg.exe` for every start. The default location is beside `filestash.exe`. The installer verifies the ZIP and binary and never replaces an existing executable. To install offline, add `--archive <zip>` using the [pinned upstream distribution](https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip). The server verifies the helper before use.
 
-The browser sign-in implementation uses [go-oidc](https://github.com/coreos/go-oidc) and [Go OAuth2](https://github.com/golang/oauth2). The shared root and account mapping stay in your local configuration. The server offers its corresponding source at `/source.zip` and includes it in the release. Keep runtime settings and credentials outside that archive.
+The browser sign-in implementation uses [go-oidc](https://github.com/coreos/go-oidc) and [Go OAuth2](https://github.com/golang/oauth2). The shared root and account mapping stay in your local configuration. The sign-in footer and `/about` link to the source for the running build at `/source.zip`. The release also contains the source archive. Keep runtime settings and credentials outside that archive.
 
 ### Optional build from source
 
